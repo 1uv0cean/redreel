@@ -36,9 +36,10 @@ The app is not notarized by Apple yet. If you download the zip with a browser, m
 
 ## Build and run
 
-You need the Blood `v0.0.25` toolchain on your `PATH`. The first build downloads Blood's own packages. The built app opens no network connections.
+You need the Blood `v0.0.25` toolchain on your `PATH`. `blood pkg fetch` downloads Blood's own packages once. The built app opens no network connections.
 
 ```sh
+blood pkg fetch
 blood check
 blood test
 blood build redreel.main -o target/redreel
