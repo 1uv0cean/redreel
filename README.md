@@ -1,5 +1,7 @@
 # RedReel
 
+[![BloodPkg](https://bloodpkg.org/badge/1uv0cean/redreel.svg)](https://bloodpkg.org/pkg/1uv0cean/redreel/)
+
 > **Your agent worked for 2 hours. Watch it in 10 seconds.**
 
 ![RedReel demo](./docs/demo.gif)
