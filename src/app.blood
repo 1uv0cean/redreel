@@ -629,7 +629,8 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
 }
 
 priv fn header(s: State, mut v: ui.View<Msg>) {
-    let bar = v.style(ui.Style { pad: ui.Insets.xy(PAD, 10.0) })
+    // macOS lays the window's buttons over the top 28 points and takes every click there.
+    let bar = v.style(ui.Style { pad: ui.Insets { left: PAD, top: 30.0, right: PAD, bottom: 8.0 } })
     v.row("header", ui.Box { style: bar, gap: 12.0, align: .Center }) { mut v =>
         v.text("title", "RedReel", text_style(mut v, 15.0, ui.FACE_SEMIBOLD, TEXT))
         let cwd = s.w.session.cwd.clone()
@@ -710,7 +711,7 @@ priv fn headline(text: str, most: u64) -> str {
 }
 
 priv fn session_list(s: State, mut v: ui.View<Msg>) {
-    let view = std.num.max<f32>(SIDE_ROW, v.height() - 130.0)
+    let view = std.num.max<f32>(SIDE_ROW, v.height() - 148.0)
     if s.logs.len() == 0 { v.text("none", "No sessions found", text_style(mut v, 12.0, ui.FACE_REGULAR, MUTED)); return }
     let at = window(s.logs_offset, s.logs.len(), SIDE_ROW, view)
     v.list("logs", ui.Box { h: .Fill }, at) { mut v =>
@@ -731,7 +732,7 @@ priv fn sidebar(s: State, mut v: ui.View<Msg>) {
     v.col("side", ui.Box { w: .Fixed(SIDE_W), h: .Fill, style: st }) { mut v =>
         if s.picking { session_list(s, mut v); return }
         let n = s.w.positions()
-        let view = std.num.max<f32>(SIDE_ROW, v.height() - 130.0)
+        let view = std.num.max<f32>(SIDE_ROW, v.height() - 148.0)
         let at = window(s.side_offset, n, SIDE_ROW, view)
         v.list("prompts", ui.Box { h: .Fill }, at) { mut v =>
             for i in at.first..at.end {
@@ -819,7 +820,7 @@ priv fn diff_list(s: State, mut v: ui.View<Msg>) {
             }
         } else {
             let adv = v.measure_text("0000000000", mono()) / 10.0
-            let view = std.num.max<f32>(ROW, v.height() - 170.0)
+            let view = std.num.max<f32>(ROW, v.height() - 188.0)
             let at = window(s.offset, n, ROW, view)
             let width = v.width() - SIDE_W
             v.list("rows", ui.Box { h: .Fill }, at) { mut v =>
