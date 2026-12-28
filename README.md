@@ -2,6 +2,8 @@
 
 > **Your agent worked for 2 hours. Watch it in 10 seconds.**
 
+![RedReel demo](./docs/demo.gif)
+
 A native macOS (Apple Silicon) GPU workbench written in [Blood](https://blood-lang.org/) for scrubbing through AI coding agent sessions **prompt by prompt**, spotting silent reversions since your last review checkpoint, and exporting inline review notes straight back to your agent.
 
 - **Local-only**: Reads session logs and Git state without ever changing them, with zero network calls and zero TLS dependency.

@@ -5,3 +5,5 @@
 *.gif
 *.mp4
 *.log
+!docs/demo.gif
+!docs/screenshot.png
