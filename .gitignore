@@ -1,0 +1,7 @@
+.DS_Store
+/target/
+/.blood/
+*.png
+*.gif
+*.mp4
+*.log
