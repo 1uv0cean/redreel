@@ -93,3 +93,29 @@ test "the newest log of a project folder is found by its encoded name" {
         assert newest_log(t.path(), "/w/my.app") is .Some(p) && p.ends_with("a.jsonl")
     }
 }
+
+test "a repository whose HEAD cannot be read says so" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("redreel")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = std.path.resolve(t.path())?
+        let s = demo_repo(dir)?
+        sh(dir, "echo 1234567890123456789012345678901234567890 > .git/HEAD")?
+        let w = from_session(move s)
+        assert !w.has_git && w.head_note.contains("unreadable")
+    }
+}
+
+test "a project reached through a symbolic link still compares with HEAD" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("redreel")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = std.path.resolve(t.path())?
+        sh(dir, "mkdir real && ln -s real link")?
+        let w = from_session(demo_repo("${dir}/link")?)
+        assert w.has_git && w.head_note == ""
+        for f in w.session.files { assert f.starts_with("${dir}/link/") }
+        let cart = w.session.files.find_index({ f => f.ends_with("cart.ts") }) ?? 99
+        assert w.heads[cart].known() && !w.heads[cart].same(w.disks[cart])
+    }
+}

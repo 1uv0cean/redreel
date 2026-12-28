@@ -1,0 +1,243 @@
+/// Turns comparisons into one flat list of fixed-height rows, ready for `v.list`.
+namespace redreel.diffview
+
+const CONTEXT: u64 = 3
+
+@derive(Copy, Eq, Show)
+pub enum Mode { Prompt, Review, Head }
+
+@derive(Copy, Eq, Show)
+pub enum RowKind { File, Hunk, Context, Added, Removed, Note }
+
+/// `old_no` and `new_no` are 1-based, 0 when the row has no line on that side.
+@derive(Copy)
+pub struct Row {
+    pub kind: RowKind
+    pub section: u64
+    pub hunk: u64 = 0
+    pub old_no: u64 = 0
+    pub new_no: u64 = 0
+    /// Line in `Diff.code`, or index into `Diff.labels` for File, Hunk and Note rows.
+    pub at: u64 = 0
+}
+
+/// One changed block: its header row and the first and last changed rows.
+@derive(Copy)
+pub struct HunkRef { pub header: u64, pub first: u64, pub last: u64, pub status: Option<redreel.review.Status> = .None }
+
+pub struct Section {
+    pub path: str
+    /// Extra words for the file header, such as why there is no recorded edit.
+    pub tag: str = ""
+    pub old: Vec<str> = []
+    pub new: Vec<str> = []
+    pub blocks: Vec<redreel.review.Hunk> = []
+    /// Used instead of `blocks` when the full contents are unknown.
+    pub raw: Vec<redreel.session.Hunk> = []
+    /// Review sections say what became of each block.
+    pub judged: bool = false
+}
+
+pub struct Diff {
+    pub rows: Vec<Row>
+    pub hunks: Vec<HunkRef>
+    pub paths: Vec<str>
+    pub tags: Vec<str>
+    pub labels: Vec<str>
+    pub code: redreel.code.Highlighted
+}
+
+pub fn section(path: str, tag: str, old: redreel.session.Body, new: redreel.session.Body) -> Section {
+    let a = old.text()
+    let b = new.text()
+    Section { path: path.clone(), tag: tag.clone(), old: redreel.review.lines_of(a), new: redreel.review.lines_of(b), blocks: redreel.review.blocks(redreel.review.edits(a, b)) }
+}
+
+pub fn shorten(path: str, cwd: str) -> str {
+    if !cwd.is_empty() && path.starts_with("${cwd}/") { path[cwd.len() + 1..path.len()].clone() } else { path.clone() }
+}
+
+const OUTSIDE: str = "changed outside recorded edits (shell, formatter or by hand)"
+
+/// What one timeline position changed: a prompt's edits, or whatever the working tree adds.
+pub fn prompt_sections(w: redreel.workspace.Workspace, pos: u64) -> Vec<Section> {
+    let out: Vec<Section> = []
+    let s = w.session
+    if w.is_tree(pos) {
+        let last = s.bodies_at(std.u64.MAX)
+        for i in 0..s.files.len() {
+            let before = if last[i].known() { last[i].clone() } else { w.heads[i].clone() }
+            if before.known() && w.disks[i].known() && !before.same(w.disks[i]) {
+                out.push(section(shorten(s.files[i], s.cwd), OUTSIDE, before, w.disks[i]))
+            }
+        }
+        return out
+    }
+    let i: u64 = 0
+    while i < s.changes.len() {
+        let c = s.changes[i]
+        i += 1
+        if c.prompt != pos { continue }
+        let path = shorten(s.files[c.file], s.cwd)
+        if !c.before.known() || !c.after.known() {
+            let tag = if c.kind is .Unrecorded { OUTSIDE } else { "full file not in the log, showing the recorded hunks" }
+            out.push(Section { path, tag: tag.clone(), raw: [redreel.session.Hunk { old_start: h.old_start, old_lines: h.old_lines, new_start: h.new_start, new_lines: h.new_lines, lines: h.lines.clone() } for h in c.hunks] })
+            continue
+        }
+        // Several edits to one file in a row read better as one diff.
+        let end = c.after.clone()
+        while i < s.changes.len() && !(c.kind is .Unrecorded) {
+            let n = s.changes[i]
+            if n.prompt != pos || n.file != c.file || n.kind is .Unrecorded || !n.after.known() || !n.before.same(end) { break }
+            end = n.after.clone()
+            i += 1
+        }
+        let tag = if c.kind is .Unrecorded { OUTSIDE } else if c.before is .Missing { "new file" } else { "" }
+        out.push(section(path, tag, c.before, end))
+    }
+    out
+}
+
+pub fn head_sections(w: redreel.workspace.Workspace, pos: u64) -> Vec<Section> {
+    let out: Vec<Section> = []
+    let now = w.bodies(pos)
+    for i in 0..now.len() {
+        if w.heads[i].known() && now[i].known() && !w.heads[i].same(now[i]) {
+            out.push(section(shorten(w.session.files[i], w.session.cwd), "", w.heads[i], now[i]))
+        }
+    }
+    out
+}
+
+/// Reviewed to current, files with reversions first.
+pub fn review_sections(w: redreel.workspace.Workspace, c: redreel.workspace.Checkpoint, pos: u64) -> (Vec<Section>, u64) {
+    let (fs, unknown) = redreel.review.review(w.heads, w.reviewed(c), w.bodies(pos))
+    let out: Vec<Section> = []
+    for pass in 0..2u64 {
+        for f in fs {
+            let bad = false
+            for h in f.hunks { if h.status is .Reverted { bad = true } }
+            if bad != (pass == 0) { continue }
+            out.push(Section {
+                path: shorten(w.session.files[f.file], w.session.cwd)
+                old: f.reviewed.clone(), new: f.current.clone(), blocks: f.hunks.clone(), judged: true
+            })
+        }
+    }
+    (move out, unknown)
+}
+
+pub fn status_text(s: redreel.review.Status) -> str {
+    match s {
+        .New => "New since review"
+        .Reverted => "Reverted since review"
+        .Rewritten => "Rewritten since review"
+        .Moved => "Moved since review"
+    }
+}
+
+priv struct Sides { old_lx: syntax.Lexer, new_lx: syntax.Lexer, old_at: u64, new_at: u64 }
+
+/// Lexes `lines` up to `to`, keeping spans only from `from`: earlier lines still feed the state.
+priv fn lex_range(mut code: redreel.code.Highlighted, mut lx: syntax.Lexer, mut at: u64, lines: Vec<str>, from: u64, to: u64) {
+    let scratch: Vec<syntax.Span> = []
+    while at < from {
+        syntax.lex_line(mut lx, redreel.code.display_line(lines[at]), mut scratch)
+        at += 1
+    }
+    while at < to {
+        code.push_line(mut lx, lines[at])
+        at += 1
+    }
+}
+
+priv fn range_text(start: u64, n: u64) -> str {
+    if n == 0 { "none" } else if n == 1 { "${start + 1}" } else { "${start + 1}-${start + n}" }
+}
+
+pub fn build(sections: Vec<Section>, all_paths: Vec<str>) -> Diff {
+    let d = Diff { rows: [], hunks: [], paths: [], tags: [], labels: [], code: redreel.code.Highlighted.new() }
+    for s in 0..sections.len() {
+        let x = sections[s]
+        d.paths.push(x.path.clone())
+        d.tags.push(x.tag.clone())
+        d.rows.push(Row { kind: .File, section: s })
+        let lang = redreel.code.language_of(x.path)
+        if x.raw.len() > 0 { push_raw(mut d, s, x.raw, lang) }
+        let sd = Sides { old_lx: syntax.start(lang), new_lx: syntax.start(lang), old_at: 0, new_at: 0 }
+        let shown: u64 = 0
+        for k in 0..x.blocks.len() {
+            let b = x.blocks[k]
+            let lead = std.num.min(CONTEXT, b.c0 - shown)
+            let next = if k + 1 < x.blocks.len() { x.blocks[k + 1].c0 } else { x.new.len() }
+            let tail = std.num.min(CONTEXT, next - b.c1)
+            let label = "lines ${range_text(b.r0, b.r1 - b.r0)} → ${range_text(b.c0, b.c1 - b.c0)}"
+            if x.judged && b.status is .Moved && b.moved_file < all_paths.len() {
+                label = "moved to ${all_paths[b.moved_file]}:${b.moved_line + 1}"
+            }
+            let h = d.hunks.len()
+            let header = d.rows.len()
+            d.labels.push(label)
+            d.rows.push(Row { kind: .Hunk, section: s, hunk: h, at: d.labels.len() - 1 })
+            push_new(mut d, mut sd, x, s, h, b.c0 - lead, b.c0, b.r0 - lead, .Context)
+            let first = d.rows.len()
+            let code_at = d.code.lines.len()
+            lex_range(mut d.code, mut sd.old_lx, mut sd.old_at, x.old, b.r0, b.r1)
+            for i in 0..b.r1 - b.r0 { d.rows.push(Row { kind: .Removed, section: s, hunk: h, old_no: b.r0 + i + 1, at: code_at + i }) }
+            push_new(mut d, mut sd, x, s, h, b.c0, b.c1, 0, .Added)
+            let last = d.rows.len() - 1
+            push_new(mut d, mut sd, x, s, h, b.c1, b.c1 + tail, b.r1, .Context)
+            shown = b.c1 + tail
+            d.hunks.push(HunkRef { header, first, last, status: if x.judged { .Some(b.status) } else { .None } })
+        }
+    }
+    d
+}
+
+priv fn push_new(mut d: Diff, mut sd: Sides, x: Section, s: u64, h: u64, from: u64, to: u64, old_from: u64, kind: RowKind) {
+    let code_at = d.code.lines.len()
+    lex_range(mut d.code, mut sd.new_lx, mut sd.new_at, x.new, from, to)
+    for i in 0..to - from {
+        d.rows.push(Row { kind, section: s, hunk: h, old_no: if kind is .Context { old_from + i + 1 } else { 0 }, new_no: from + i + 1, at: code_at + i })
+    }
+}
+
+priv fn push_raw(mut d: Diff, s: u64, raw: Vec<redreel.session.Hunk>, lang: str) {
+    for r in raw {
+        let h = d.hunks.len()
+        let header = d.rows.len()
+        d.labels.push("lines ${r.old_start} → ${r.new_start}, line numbers as recorded")
+        d.rows.push(Row { kind: .Hunk, section: s, hunk: h, at: d.labels.len() - 1 })
+        let lx = syntax.start(lang)
+        let old_no = r.old_start
+        let new_no = r.new_start
+        let first: Option<u64> = .None
+        let last = header
+        for l in r.lines {
+            if l.is_empty() || l.starts_with("\\") { continue }
+            let kind: RowKind = if l.starts_with("-") { .Removed } else if l.starts_with("+") { .Added } else { .Context }
+            d.code.push_line(mut lx, l[1..l.len()])
+            if !(kind is .Context) {
+                last = d.rows.len()
+                if first.is_none() { first = .Some(last) }
+            }
+            d.rows.push(Row {
+                kind, section: s, hunk: h
+                old_no: if kind is .Added { 0 } else { old_no }
+                new_no: if kind is .Removed { 0 } else { new_no }
+                at: d.code.lines.len() - 1
+            })
+            if !(kind is .Added) { old_no += 1 }
+            if !(kind is .Removed) { new_no += 1 }
+        }
+        d.hunks.push(HunkRef { header, first: first ?? header, last })
+    }
+}
+
+/// Added and removed line counts over all blocks.
+pub fn Diff.totals(d: Diff) -> (u64, u64) {
+    let add: u64 = 0
+    let del: u64 = 0
+    for r in d.rows { if r.kind is .Added { add += 1 } else if r.kind is .Removed { del += 1 } }
+    (add, del)
+}

@@ -1,0 +1,651 @@
+/// The window: state, the pure `update`, and `draw`.
+namespace redreel.app
+
+const ROW: f32 = redreel.code.ROW_H
+const SIDE_W: f32 = 300.0
+const SIDE_ROW: f32 = 62.0
+const PAD: f32 = 16.0
+const BG: u32 = 0x14171c
+const PANEL: u32 = 0x1a1e25
+const LINE: u32 = 0x2a303a
+const TEXT: u32 = 0xe2e6ec
+const MUTED: u32 = 0x97a1af
+const RED: u32 = 0xff6b6b
+const AMBER: u32 = 0xf2b866
+const GREEN: u32 = 0x5fcf8e
+const BLUE: u32 = 0x7fb4ff
+
+pub enum Msg {
+    Goto { pos: u64 }
+    Step { forward: bool }
+    SetMode { ix: u64 }
+    ToggleReviewed
+    NextHunk { forward: bool }
+    Pick { row: u64, extend: bool }
+    Scroll { dx: f32, dy: f32, h: f32 }
+    SideScroll { dy: f32, h: f32 }
+    StartNote
+    NoteText { text: str }
+    SaveNote
+    CancelNote
+    DeleteNote { ix: u64 }
+    Copy
+    Reload
+}
+
+/// Per timeline position, for the bars and the prompt list.
+@derive(Copy)
+pub struct Tick { pub added: u64 = 0, pub removed: u64 = 0, pub unrecorded: bool = false, pub reverted: u64 = 0 }
+
+pub struct State {
+    pub w: redreel.workspace.Workspace
+    pub pos: u64 = 0
+    pub mode: redreel.diffview.Mode = .Prompt
+    pub checkpoint: Option<redreel.workspace.Checkpoint> = .None
+    pub ticks: Vec<Tick> = []
+    pub diff: redreel.diffview.Diff
+    pub unknown: u64 = 0
+    pub notes: Vec<redreel.export.Note> = []
+    /// The note being written, with its text field value.
+    pub draft: Option<redreel.export.Note> = .None
+    pub hunk: u64 = 0
+    pub sel: Option<(u64, u64)> = .None
+    pub offset: f32 = 0.0
+    pub hx: f32 = 0.0
+    pub side_offset: f32 = 0.0
+    /// List heights as last reported by an input event.
+    pub view_h: f32 = 560.0
+    pub side_h: f32 = 600.0
+    pub toast: str = ""
+    /// Work for the host loop after an update.
+    pub clipboard: Option<str> = .None
+    pub reload: bool = false
+}
+
+pub fn State.new(move w: redreel.workspace.Workspace) -> State {
+    let s = State { w: move w, diff: redreel.diffview.build([], []) }
+    s.ticks = ticks_of(s.w)
+    let n = s.w.positions()
+    if n > 0 { s.pos = n - 1 }
+    s.rebuild()
+    s.keep_side_visible()
+    s
+}
+
+/// Swaps in a freshly read workspace. The checkpoint and notes stay: that is what they are for.
+pub fn State.replace(mut s: State, move w: redreel.workspace.Workspace) {
+    let at_end = s.pos + 1 >= s.w.positions()
+    s.w = move w
+    let n = s.w.positions()
+    s.ticks = ticks_of(s.w)
+    if at_end || s.pos >= n { s.pos = if n > 0 { n - 1 } else { 0 } }
+    s.mark_reversions()
+    s.rebuild()
+    s.toast = "Reloaded: ${s.w.session.prompts.len()} prompts"
+}
+
+priv fn ticks_of(w: redreel.workspace.Workspace) -> Vec<Tick> {
+    let out: Vec<Tick> = Vec.filled<Tick>(w.positions(), Tick {})
+    for p in 0..out.len() {
+        for x in redreel.diffview.prompt_sections(w, p) {
+            if x.tag == redreel.diffview.OUTSIDE { out[p].unrecorded = true }
+            for b in x.blocks { out[p].added += b.c1 - b.c0; out[p].removed += b.r1 - b.r0 }
+            for h in x.raw {
+                for l in h.lines {
+                    if l.starts_with("+") { out[p].added += 1 } else if l.starts_with("-") { out[p].removed += 1 }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Counts, for each position after the checkpoint, the reviewed work gone in the files it touched.
+priv fn State.mark_reversions(mut s: State) {
+    for i in 0..s.ticks.len() { s.ticks[i].reverted = 0 }
+    let .Some(c) = s.checkpoint else { return }
+    let then = s.w.reviewed(c)
+    let from = c.pos + 1
+    let before: u64 = 0
+    for p in from..s.ticks.len() {
+        if s.ticks[p].added + s.ticks[p].removed == 0 { continue }
+        let (fs, _) = redreel.review.review(s.w.heads, then, s.w.bodies(p))
+        let now = redreel.review.count(fs, .Reverted)
+        // Flag the prompt that caused it, not every later one that still lacks the lines.
+        s.ticks[p].reverted = if now > before { now - before } else { 0 }
+        before = now
+    }
+}
+
+pub fn State.side_names(s: State) -> (str, str) {
+    let now = if s.w.is_tree(s.pos) { "the working tree" } else { s.w.label(s.pos) }
+    let old = match s.mode {
+        .Prompt => "the version before ${now}"
+        .Head => if s.w.has_git { "HEAD" } else { "the session start" }
+        .Review => match s.checkpoint { .Some(c) => "the reviewed version (${c.label})", .None => "the reviewed version" }
+    }
+    (old, now)
+}
+
+priv fn State.rebuild(mut s: State) {
+    s.unknown = 0
+    let sections: Vec<redreel.diffview.Section> = []
+    if s.w.positions() > 0 {
+        match s.mode {
+            .Prompt => { sections = redreel.diffview.prompt_sections(s.w, s.pos) }
+            .Head => { sections = redreel.diffview.head_sections(s.w, s.pos) }
+            .Review => {
+                if s.checkpoint is .Some(c) {
+                    let (ss, unknown) = redreel.diffview.review_sections(s.w, c, s.pos)
+                    sections = move ss
+                    s.unknown = unknown
+                }
+            }
+        }
+    }
+    let paths = [redreel.diffview.shorten(f, s.w.session.cwd) for f in s.w.session.files]
+    s.diff = redreel.diffview.build(sections, paths)
+    s.hunk = 0
+    s.sel = .None
+    s.offset = 0.0
+    s.hx = 0.0
+    s.select_hunk()
+    s.place_notes()
+}
+
+/// Adds saved notes under the rows they are about, wherever those rows are on show.
+priv fn State.place_notes(mut s: State) {
+    let (old_name, new_name) = s.side_names()
+    let where_to: Map<u64, Vec<u64>> = Map.new()
+    let any = false
+    for n in 0..s.notes.len() {
+        let note = s.notes[n]
+        if note.old_name != old_name || note.new_name != new_name { continue }
+        for r in 0..s.diff.rows.len() {
+            let row = s.diff.rows[r]
+            if row.kind is .File | .Hunk | .Note || s.diff.paths[row.section] != note.path { continue }
+            let hit = if note.new_to > 0 { row.new_no == note.new_to } else { row.kind is .Removed && row.old_no == note.old_to }
+            if hit {
+                let at = where_to.lookup(r) ?? []
+                at.push(n)
+                where_to.insert(r, at)
+                any = true
+                break
+            }
+        }
+    }
+    if !any { return }
+    // Row numbers shift, so hunks and the selection move with them.
+    let shift: Vec<u64> = []
+    let rows: Vec<redreel.diffview.Row> = []
+    for r in 0..s.diff.rows.len() {
+        shift.push(rows.len())
+        rows.push(s.diff.rows[r])
+        for n in where_to.lookup(r) ?? [] {
+            rows.push(redreel.diffview.Row { kind: .Note, section: s.diff.rows[r].section, hunk: s.diff.rows[r].hunk, at: n })
+        }
+    }
+    s.diff.rows = move rows
+    for h in mut s.diff.hunks { h.header = shift[h.header]; h.first = shift[h.first]; h.last = shift[h.last] }
+    if s.sel is .Some((a, b)) { s.sel = .Some((shift[a], shift[b])) }
+}
+
+priv fn State.select_hunk(mut s: State) {
+    if s.hunk < s.diff.hunks.len() {
+        let h = s.diff.hunks[s.hunk]
+        s.sel = .Some((h.first, h.last))
+    }
+}
+
+priv fn limit(offset: f32, rows: u64, row_h: f32, view: f32) -> f32 {
+    let most = std.num.max<f32>(0.0, rows.to_f32() * row_h - view)
+    std.num.clamp<f32>(offset, 0.0, most)
+}
+
+priv fn State.show_hunk(mut s: State) {
+    if s.hunk >= s.diff.hunks.len() { return }
+    let y = s.diff.hunks[s.hunk].header.to_f32() * ROW
+    let bottom = (s.diff.hunks[s.hunk].last + 2).to_f32() * ROW
+    if y < s.offset || bottom > s.offset + s.view_h { s.offset = limit(y - ROW * 2.0, s.diff.rows.len(), ROW, s.view_h) }
+}
+
+priv fn State.keep_side_visible(mut s: State) {
+    let y = s.pos.to_f32() * SIDE_ROW
+    if y < s.side_offset { s.side_offset = y }
+    if y + SIDE_ROW > s.side_offset + s.side_h { s.side_offset = y + SIDE_ROW - s.side_h }
+    s.side_offset = limit(s.side_offset, s.w.positions(), SIDE_ROW, s.side_h)
+}
+
+/// The selected code as a note without text; `.None` when no code row is selected.
+pub fn State.picked(s: State) -> Option<redreel.export.Note> {
+    let .Some((a, b)) = s.sel else { return .None }
+    if a >= s.diff.rows.len() { return .None }
+    let section = s.diff.rows[a].section
+    let (old_name, new_name) = s.side_names()
+    let n = redreel.export.Note { path: s.diff.paths[section].clone(), old_name, new_name, lines: [], git: s.w.has_git }
+    for r in a..b + 1 {
+        let row = s.diff.rows[r]
+        if row.section != section { break }
+        if row.kind is .File | .Hunk | .Note { continue }
+        let mark = if row.kind is .Removed { "-" } else if row.kind is .Added { "+" } else { " " }
+        n.lines.push("${mark}${s.diff.code.line(row.at)}")
+        if row.kind is .Removed {
+            if n.old_from == 0 { n.old_from = row.old_no }
+            n.old_to = row.old_no
+        } else {
+            if n.new_from == 0 { n.new_from = row.new_no }
+            n.new_to = row.new_no
+        }
+        if row.hunk < s.diff.hunks.len() && s.diff.hunks[row.hunk].status is .Some(st) && !(row.kind is .Context) {
+            n.status = redreel.diffview.status_text(st)
+        }
+    }
+    if n.lines.len() == 0 { return .None }
+    // The nearest line above that still exists tells the agent where removed code belongs.
+    let r = a
+    while r > 0 && s.diff.rows[r].section == section {
+        r -= 1
+        if s.diff.rows[r].section == section && s.diff.rows[r].new_no > 0 { n.after = s.diff.rows[r].new_no; break }
+    }
+    .Some(move n)
+}
+
+pub fn composer_id() -> ui.Id { ui.key("root").child("body").child("main").child("composer").child("note") }
+
+pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let quiet = msg is .Scroll { .. } | .SideScroll { .. } | .NoteText { .. }
+    if !quiet { s.toast = "" }
+    match move msg {
+        .Goto { pos } => {
+            if pos < s.w.positions() && pos != s.pos {
+                s.pos = pos
+                s.draft = .None
+                s.rebuild()
+                s.keep_side_visible()
+            }
+        }
+        .Step { forward } => {
+            if forward && s.pos + 1 < s.w.positions() { cmds.send(.Goto { pos: s.pos + 1 }) }
+            if !forward && s.pos > 0 { cmds.send(.Goto { pos: s.pos - 1 }) }
+        }
+        .SetMode { ix } => {
+            s.mode = if ix == 0 { .Prompt } else if ix == 1 { .Review } else { .Head }
+            s.draft = .None
+            s.rebuild()
+        }
+        .ToggleReviewed => {
+            if s.w.positions() > 0 {
+                let same = if s.checkpoint is .Some(c) { c.pos == s.pos } else { false }
+                if same {
+                    s.checkpoint = .None
+                    s.toast = "Checkpoint cleared"
+                } else {
+                    s.checkpoint = .Some(s.w.mark(s.pos))
+                    s.toast = "Reviewed: ${s.w.label(s.pos)}"
+                }
+                s.draft = .None
+                s.mark_reversions()
+                s.rebuild()
+            }
+        }
+        .NextHunk { forward } => {
+            if forward && s.hunk + 1 < s.diff.hunks.len() { s.hunk += 1 }
+            if !forward && s.hunk > 0 { s.hunk -= 1 }
+            s.select_hunk()
+            s.show_hunk()
+        }
+        .Pick { row, extend } => {
+            if row < s.diff.rows.len() && !(s.diff.rows[row].kind is .File | .Note) {
+                s.hunk = s.diff.rows[row].hunk
+                if s.diff.rows[row].kind is .Hunk { s.select_hunk() }
+                else if extend && s.sel is .Some((a, b)) { s.sel = .Some((std.num.min(a, row), std.num.max(b, row))) }
+                else { s.sel = .Some((row, row)) }
+            }
+        }
+        .Scroll { dx, dy, h } => {
+            s.view_h = h
+            s.offset = limit(s.offset + dy, s.diff.rows.len(), ROW, h)
+            s.hx = std.num.clamp<f32>(s.hx + dx, 0.0, 4000.0)
+        }
+        .SideScroll { dy, h } => {
+            s.side_h = h
+            s.side_offset = limit(s.side_offset + dy, s.w.positions(), SIDE_ROW, h)
+        }
+        .StartNote => {
+            s.draft = s.picked()
+            if s.draft.is_some() { cmds.focus(composer_id()) } else { s.toast = "Select a line or hunk first" }
+        }
+        .NoteText { text } => {
+            if std.mem.take(mut s.draft) is .Some(d) { s.draft = .Some(redreel.export.Note { text, ..d.clone() }) }
+        }
+        .SaveNote => {
+            if std.mem.take(mut s.draft) is .Some(d) {
+                if d.text.trim().is_empty() { s.toast = "Empty note discarded" }
+                else {
+                    s.notes.push(d.clone())
+                    let (offset, hunk, sel) = (s.offset, s.hunk, s.sel)
+                    s.rebuild()
+                    s.offset = offset
+                    s.hunk = hunk
+                    if sel.is_some() { s.select_hunk() }
+                    s.toast = "Note saved, ${s.notes.len()} to copy"
+                }
+            }
+        }
+        .CancelNote => { s.draft = .None }
+        .DeleteNote { ix } => {
+            if ix < s.notes.len() {
+                let _ = try s.notes.remove(ix)
+                let offset = s.offset
+                s.rebuild()
+                s.offset = offset
+            }
+        }
+        .Copy => {
+            if s.notes.len() > 0 {
+                s.clipboard = .Some(redreel.export.format(s.notes))
+                s.toast = if s.notes.len() == 1 { "Copied 1 note for your agent" } else { "Copied ${s.notes.len()} notes for your agent" }
+            } else if s.picked() is .Some(n) {
+                s.clipboard = .Some(redreel.export.format([n]))
+                s.toast = "Copied the selected code for your agent"
+            } else { s.toast = "Nothing to copy here" }
+        }
+        .Reload => { s.reload = true }
+    }
+    move cmds
+}
+
+priv fn rgb(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
+priv fn tint(c: u32, a: f32) -> ui.Color { ui.Color.from_rgb(c, a) }
+
+priv fn text_style(mut v: ui.View<Msg>, size: f32, face: u8, color: u32) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(rgb(color)) })
+}
+
+/// The visible window of a list whose rows all have height `row_h`.
+priv fn window(offset: f32, rows: u64, row_h: f32, view: f32) -> ui.ListAt {
+    let y = limit(offset, rows, row_h, view)
+    let anchor = (y / row_h).to_u64()
+    let end = std.num.min(rows, anchor + (view / row_h).to_u64() + 4)
+    ui.ListAt { first: if anchor > 2 { anchor - 2 } else { 0 }, end, anchor, top: anchor.to_f32() * row_h - y, sticky: .None, count: rows }
+}
+
+priv fn mono() -> ui.Font { ui.Font.sized(redreel.code.FONT_PT, ui.FACE_MONO) }
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let root = v.style(ui.Style { bg: .Some(rgb(BG)) })
+    v.col("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        header(s, mut v)
+        timeline(s, mut v)
+        v.row("body", ui.Box { h: .Fill }) { mut v =>
+            sidebar(s, mut v)
+            v.col("main", ui.Box { h: .Fill }) { mut v =>
+                toolbar(s, mut v)
+                diff_list(s, mut v)
+                if s.draft is .Some(d) { composer(d, mut v) }
+                footer(s, mut v)
+            }
+        }
+    }
+    let none = ui.Mods {}
+    v.key(.Char { ch: 'j' }, none, .NextHunk { forward: true })
+    v.key(.Char { ch: 'k' }, none, .NextHunk { forward: false })
+    v.key(.Right, none, .Step { forward: true })
+    v.key(.Left, none, .Step { forward: false })
+    v.key(.Char { ch: 'l' }, none, .Step { forward: true })
+    v.key(.Char { ch: 'h' }, none, .Step { forward: false })
+    v.key(.Char { ch: 'r' }, none, .ToggleReviewed)
+    v.key(.Char { ch: '1' }, none, .SetMode { ix: 0 })
+    v.key(.Char { ch: '2' }, none, .SetMode { ix: 1 })
+    v.key(.Char { ch: '3' }, none, .SetMode { ix: 2 })
+    v.key(.Char { ch: 'c' }, none, .StartNote)
+    v.key(.Char { ch: 'y' }, none, .Copy)
+    v.key(.Char { ch: 'c' }, ui.Mods { cmd: true }, .Copy)
+    v.key(.Char { ch: 'r' }, ui.Mods { cmd: true }, .Reload)
+}
+
+priv fn header(s: State, mut v: ui.View<Msg>) {
+    let bar = v.style(ui.Style { pad: ui.Insets.xy(PAD, 10.0) })
+    v.row("header", ui.Box { style: bar, gap: 12.0, align: .Center }) { mut v =>
+        v.text("title", "RedReel", text_style(mut v, 15.0, ui.FACE_SEMIBOLD, TEXT))
+        let cwd = s.w.session.cwd.clone()
+        v.text("project", if cwd.is_empty() { "No session" } else { cwd }, text_style(mut v, 13.0, ui.FACE_REGULAR, MUTED))
+        v.space()
+        let here = if s.checkpoint is .Some(c) { c.pos == s.pos } else { false }
+        if s.checkpoint is .Some(c) { ui.kit.badge(mut v, "cp", "Reviewed: ${c.label}", .Ok, .Dark) }
+        ui.kit.button(mut v, "review", if here { "Clear checkpoint" } else { "Mark reviewed" }, ui.kit.ButtonStyle {}, .Dark, .ToggleReviewed)
+        ui.kit.button(mut v, "copy", if s.notes.len() > 0 { "Copy for agent (${s.notes.len()})" } else { "Copy for agent" }, ui.kit.ButtonStyle { kind: .Primary }, .Dark, .Copy)
+    }
+}
+
+/// Bars show how much each prompt changed; the slider below them scrubs.
+priv fn timeline(s: State, mut v: ui.View<Msg>) {
+    let n = s.w.positions()
+    if n == 0 { return }
+    let w = std.num.max<f32>(200.0, v.width() - PAD * 2.0)
+    let st = v.style(ui.Style { pad: ui.Insets.xy(PAD, 0.0) })
+    v.col("timeline", ui.Box { style: st, gap: 2.0 }) { mut v =>
+        let most: u64 = 1
+        for t in s.ticks { most = std.num.max(most, t.added + t.removed) }
+        let step = if n > 1 { (w - 16.0) / (n - 1).to_f32() } else { 0.0 }
+        let bw = std.num.clamp<f32>(step * 0.5, 3.0, 26.0)
+        v.row("bars", ui.Box { w: .Fixed(w), h: .Fixed(46.0) }) { mut v =>
+            for i in 0..n {
+                let t = s.ticks[i]
+                let size = t.added + t.removed
+                // Square root keeps small edits visible beside a large one.
+                let h = if size == 0 { 2.0 } else { 6.0 + 30.0 * (size.to_f32() / most.to_f32()).sqrt() }
+                let c = if t.reverted > 0 { RED } else if t.unrecorded { AMBER } else { BLUE }
+                let x = std.num.clamp<f32>(8.0 + step * i.to_f32() - bw / 2.0, 0.0, w - bw)
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, 44.0 - h, bw, h), fill: tint(c, if i == s.pos { 1.0 } else { 0.5 }), radius: 2.0 })
+                if s.checkpoint is .Some(k) && k.pos == i {
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x + bw / 2.0 - 1.0, 0.0, 2.0, 46.0), fill: rgb(GREEN) })
+                }
+            }
+        }
+        if n > 1 {
+            let spec = ui.kit.SliderSpec { min: 0.0, max: (n - 1).to_f32(), step: 1.0, width: w }
+            ui.kit.slider(mut v, "scrub", "Timeline", s.pos.to_f32(), spec, .Dark) { x => Msg.Goto { pos: std.f32.round(x).to_u64() } }
+        }
+    }
+}
+
+priv fn clock(time: str) -> str { if time.len() >= 16 && time.is_char_boundary(11) && time.is_char_boundary(16) { time[11..16].clone() } else { "" } }
+
+/// The first line, cut to what two rows can hold.
+priv fn headline(text: str, most: u64) -> str {
+    let one = text.replace("\n", " ")
+    if one.len() <= most { one } else { "${one[0..one.floor_char_boundary(most)].clone()}…" }
+}
+
+priv fn sidebar(s: State, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(rgb(PANEL)) })
+    v.col("side", ui.Box { w: .Fixed(SIDE_W), h: .Fill, style: st }) { mut v =>
+        let n = s.w.positions()
+        let view = std.num.max<f32>(SIDE_ROW, v.height() - 130.0)
+        let at = window(s.side_offset, n, SIDE_ROW, view)
+        v.list("prompts", ui.Box { h: .Fill }, at) { mut v =>
+            for i in at.first..at.end {
+                let on = i == s.pos
+                let row = v.style(ui.Style {
+                    pad: ui.Insets.xy(PAD, 8.0), clip_children: true
+                    bg: .Some(if on { tint(BLUE, 0.16) } else { rgb(PANEL) }), hover_bg: .Some(tint(BLUE, if on { 0.2 } else { 0.08 }))
+                })
+                v.col_ix(i, ui.Box { h: .Fixed(SIDE_ROW), style: row, gap: 3.0 }) { mut v =>
+                    v.on_click(.Goto { pos: i })
+                    v.row("meta", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                        let t = s.ticks[i]
+                        let name = if s.w.is_tree(i) { "Working tree" } else { "Prompt ${i + 1}" }
+                        v.text("n", name, text_style(mut v, 12.0, ui.FACE_SEMIBOLD, if on { TEXT } else { MUTED }))
+                        if !s.w.is_tree(i) { v.text("t", clock(s.w.session.prompts[i].time), text_style(mut v, 12.0, ui.FACE_REGULAR, MUTED)) }
+                        v.space()
+                        if t.reverted > 0 { v.text("rev", "${t.reverted} reverted", text_style(mut v, 12.0, ui.FACE_SEMIBOLD, RED)) }
+                        else if t.unrecorded { v.text("rev", "unrecorded", text_style(mut v, 12.0, ui.FACE_REGULAR, AMBER)) }
+                        if t.added > 0 { v.text("a", "+${t.added}", text_style(mut v, 12.0, ui.FACE_REGULAR, GREEN)) }
+                        if t.removed > 0 { v.text("d", "−${t.removed}", text_style(mut v, 12.0, ui.FACE_REGULAR, RED)) }
+                    }
+                    let words = if s.w.is_tree(i) { "Files on disk now" } else { s.w.session.prompts[i].text.clone() }
+                    v.text("p", if words.is_empty() { "No prompt text in the log" } else { headline(words, 74) }, text_style(mut v, 12.0, ui.FACE_REGULAR, TEXT))
+                }
+            }
+        }
+    }
+    v.on_input { move e =>
+        match e.kind {
+            .Wheel { dy, .. } => .Send(.SideScroll { dy, h: e.rect.h })
+            _ => .Pass
+        }
+    }
+}
+
+priv fn toolbar(s: State, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { pad: ui.Insets.xy(PAD, 8.0) })
+    v.row("tools", ui.Box { style: st, gap: 14.0, align: .Center }) { mut v =>
+        let ix: u64 = match s.mode { .Prompt => 0, .Review => 1, .Head => 2 }
+        let base = if s.w.has_git { "vs HEAD" } else { "vs start" }
+        ui.kit.segments(mut v, "mode", ["This prompt", "Since review", base], ix, 330.0, .Dark) { i => Msg.SetMode { ix: i } }
+        let (add, del) = s.diff.totals()
+        v.text("sum", "${s.diff.paths.len()} ${if s.diff.paths.len() == 1 { "file" } else { "files" }}, +${add} −${del}", text_style(mut v, 12.0, ui.FACE_REGULAR, MUTED))
+        let bad: u64 = 0
+        for h in s.diff.hunks { if h.status is .Some(st) && st is .Reverted { bad += 1 } }
+        if bad > 0 { ui.kit.badge(mut v, "bad", "${bad} reverted since review", .Danger, .Dark) }
+        if !s.w.head_note.is_empty() { ui.kit.badge(mut v, "head", s.w.head_note, .Warn, .Dark) }
+        if s.unknown > 0 { ui.kit.badge(mut v, "unk", "${s.unknown} files not comparable", .Warn, .Dark) }
+    }
+}
+
+priv fn empty_words(s: State) -> (str, str) {
+    if s.w.positions() == 0 { return ("No prompts in this log", "Open another session file: redreel <session.jsonl>") }
+    match s.mode {
+        .Review => match s.checkpoint {
+            .None => ("Nothing marked as reviewed yet", "Go to the last prompt you trust and press R. RedReel then shows what changed since.")
+            .Some(c) => if s.pos < c.pos { ("This is before your checkpoint", "Move past ${c.label} to see what changed since.") }
+                else { ("No changes since ${c.label}", "Everything you reviewed is still in place here.") }
+        }
+        .Head => ("Same as ${if s.w.has_git { "HEAD" } else { "the session start" }}", "A reviewed change can still be missing. Check Since review.")
+        .Prompt => {
+            let runs = if s.w.is_tree(s.pos) { 0 } else { s.w.session.prompts[s.pos].shell_runs }
+            if runs > 0 { ("No recorded edits in this prompt", "It ran ${runs} shell commands. Files they changed appear as unrecorded changes at the next edit or in the working tree.") }
+            else { ("No file changes here", "Use the arrow keys to move along the timeline.") }
+        }
+    }
+}
+
+priv fn diff_list(s: State, mut v: ui.View<Msg>) {
+    let n = s.diff.rows.len()
+    let blank = n == 0 || (s.mode is .Review && (if s.checkpoint is .Some(c) { s.pos < c.pos } else { true }))
+    v.col("diff", ui.Box { h: .Fill }) { mut v =>
+        if blank {
+            let (title, detail) = empty_words(s)
+            v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 6.0 }) { mut v =>
+                v.text("t", title, text_style(mut v, 15.0, ui.FACE_SEMIBOLD, TEXT))
+                v.text("d", detail, text_style(mut v, 13.0, ui.FACE_REGULAR, MUTED))
+            }
+        } else {
+            let adv = v.measure_text("0000000000", mono()) / 10.0
+            let view = std.num.max<f32>(ROW, v.height() - 170.0)
+            let at = window(s.offset, n, ROW, view)
+            let width = v.width() - SIDE_W
+            v.list("rows", ui.Box { h: .Fill }, at) { mut v =>
+                for i in at.first..at.end { diff_row(s, mut v, i, adv, width) }
+            }
+        }
+    }
+    v.on_input { move e =>
+        match e.kind {
+            .Wheel { dx, dy, .. } => .Send(.Scroll { dx, dy, h: e.rect.h })
+            .Down { button, .. } => if button is .Left && !blank && e.y >= 0.0 {
+                .Send(.Pick { row: ((limit(s.offset, n, ROW, e.rect.h) + e.y) / ROW).to_u64(), extend: e.mods.shift })
+            } else { .Pass }
+            _ => .Pass
+        }
+    }
+}
+
+priv fn status_color(t: redreel.review.Status) -> u32 {
+    match t { .Reverted => RED, .Rewritten => AMBER, .Moved => BLUE, .New => MUTED }
+}
+
+priv fn diff_row(s: State, mut v: ui.View<Msg>, i: u64, adv: f32, width: f32) {
+    let r = s.diff.rows[i]
+    let picked = if s.sel is .Some((a, b)) { i >= a && i <= b } else { false }
+    let status: Option<redreel.review.Status> = if r.hunk < s.diff.hunks.len() && !(r.kind is .File) { s.diff.hunks[r.hunk].status } else { .None }
+    match r.kind {
+        .File => {
+            let st = v.style(ui.Style { bg: .Some(rgb(PANEL)), pad: ui.Insets.xy(PAD, 0.0) })
+            v.row_ix(i, ui.Box { h: .Fixed(ROW), style: st, gap: 10.0, align: .Center }) { mut v =>
+                v.text("path", s.diff.paths[r.section], text_style(mut v, 13.0, ui.FACE_SEMIBOLD, TEXT))
+                let tag = s.diff.tags[r.section].clone()
+                if !tag.is_empty() { v.text("tag", tag, text_style(mut v, 12.0, ui.FACE_REGULAR, if tag == "new file" { MUTED } else { AMBER })) }
+            }
+        }
+        .Hunk => {
+            let st = v.style(ui.Style { bg: .Some(rgb(BG)), pad: ui.Insets.xy(PAD, 0.0) })
+            v.row_ix(i, ui.Box { h: .Fixed(ROW), style: st, gap: 10.0, align: .Center }) { mut v =>
+                if status is .Some(t) {
+                    v.text("status", redreel.diffview.status_text(t), text_style(mut v, 12.0, ui.FACE_SEMIBOLD, status_color(t)))
+                }
+                v.text("where", s.diff.labels[r.at], text_style(mut v, 12.0, ui.FACE_REGULAR, MUTED))
+                if status is .Some(t) && t is .Reverted {
+                    v.text("why", if s.w.has_git { "back to HEAD, so git diff HEAD does not show it" } else { "back to how the session started" }, text_style(mut v, 12.0, ui.FACE_REGULAR, MUTED))
+                }
+            }
+        }
+        .Note => {
+            let st = v.style(ui.Style { bg: .Some(tint(BLUE, 0.12)), pad: ui.Insets.xy(PAD, 0.0) })
+            v.row_ix(i, ui.Box { h: .Fixed(ROW), style: st, gap: 10.0, align: .Center }) { mut v =>
+                v.text("k", "Note", text_style(mut v, 12.0, ui.FACE_SEMIBOLD, BLUE))
+                v.text("text", headline(s.notes[r.at].text, 120), text_style(mut v, 12.0, ui.FACE_REGULAR, TEXT))
+                v.space()
+                v.button_styled("x", "Delete", text_style(mut v, 12.0, ui.FACE_REGULAR, MUTED), .DeleteNote { ix: r.at })
+            }
+        }
+        _ => {
+            let fill = if r.kind is .Added { tint(GREEN, 0.06) } else if r.kind is .Removed { tint(RED, 0.07) } else { rgb(BG) }
+            let st = v.style(ui.Style { bg: .Some(fill) })
+            v.row_ix(i, ui.Box { h: .Fixed(ROW), style: st }) { mut v =>
+                // Neutral, so removed and added lines keep their color while selected.
+                if picked { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, width, ROW), fill: tint(TEXT, 0.045) }) }
+                if !(r.kind is .Context) && status is .Some(t) && !(t is .New) {
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 4.0, ROW), fill: rgb(status_color(t)) })
+                }
+                number(mut v, r.old_no, 8.0, picked)
+                number(mut v, r.new_no, 52.0, picked)
+                let mark = if r.kind is .Added { "+" } else if r.kind is .Removed { "-" } else { "" }
+                let _ = v.paint_text(mark, ui.PaintText { at: ui.Rect.new(102.0, 2.0, 14.0, 16.0), color: rgb(if r.kind is .Added { GREEN } else { RED }), font: mono() })
+                v.rect("gutter", ui.Box { w: .Fixed(120.0), h: .Fixed(ROW) })
+                let clip = v.style(ui.Style { clip_children: true })
+                v.row("code", ui.Box { h: .Fixed(ROW), style: clip }) { mut v =>
+                    redreel.code.paint_line(mut v, s.diff.code, r.at, 0.0 - s.hx, adv, width)
+                }
+            }
+        }
+    }
+}
+
+priv fn number(mut v: ui.View<Msg>, n: u64, x: f32, bright: bool) {
+    if n == 0 { return }
+    let _ = v.paint_text("${n}", ui.PaintText { at: ui.Rect.new(x, 2.0, 40.0, 16.0), color: rgb(if bright { TEXT } else { MUTED }), font: ui.Font { align: .Right, ..mono() } })
+}
+
+priv fn composer(d: redreel.export.Note, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(rgb(PANEL)), pad: ui.Insets.xy(PAD, 10.0) })
+    v.col("composer", ui.Box { style: st, gap: 6.0 }) { mut v =>
+        v.text("where", "${d.path}, ${d.place()}", text_style(mut v, 12.0, ui.FACE_REGULAR, MUTED))
+        let field = v.style(ui.Style { bg: .Some(rgb(BG)), border: .Some(rgb(BLUE)), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(10.0, 6.0), color: .Some(rgb(TEXT)), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+        v.field("note", "Review note", d.text, ui.FieldSpec { style: field }) { move text => Msg.NoteText { text } }
+        v.on_key(.Enter, ui.Mods {}, .SaveNote)
+        v.on_key(.Escape, ui.Mods {}, .CancelNote)
+    }
+}
+
+priv fn footer(s: State, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(rgb(PANEL)), pad: ui.Insets.xy(PAD, 6.0) })
+    v.row("footer", ui.Box { style: st, align: .Center }) { mut v =>
+        let keys = if s.draft.is_some() { "Enter saves the note, Esc cancels" } else { "← → prompt   J K hunk   R reviewed   1 2 3 view   C note   Y copy for agent   ⌘R reload" }
+        v.text("keys", keys, text_style(mut v, 12.0, ui.FACE_REGULAR, MUTED))
+        v.space()
+        v.text("toast", s.toast, text_style(mut v, 12.0, ui.FACE_SEMIBOLD, GREEN))
+        v.describe_live_polite()
+    }
+}

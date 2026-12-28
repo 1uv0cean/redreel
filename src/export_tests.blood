@@ -1,0 +1,30 @@
+namespace redreel.export
+
+priv fn lost() -> Note {
+    Note {
+        path: "src/api/user.ts", status: "Reverted since review"
+        old_name: "the reviewed version (prompt 3)", new_name: "the working tree"
+        old_from: 11, old_to: 13, after: 10
+        lines: ["-  if (!res.ok) {", "-    throw new Error();", "-  }"]
+    }
+}
+
+test "a reverted hunk exports file, range, code, place to restore and a default ask" {
+    let t = format([lost()])
+    assert t == "Review feedback on your changes. Please address it.\n\n## 1. src/api/user.ts (reverted since review)\n\nWhere: lines 11-13 in the reviewed version (prompt 3)\nI had already reviewed this change. It is back to what HEAD has, so `git diff HEAD` does not show the loss.\nThe removed lines came right after current line 10.\n\n```diff\n-  if (!res.ok) {\n-    throw new Error();\n-  }\n```\n\nNote: Restore this unless you removed it on purpose. If so, say why.\n"
+}
+
+test "without a repository the text does not mention HEAD" {
+    assert !format([Note { git: false, ..lost() }]).contains("HEAD")
+}
+
+test "a written note replaces the default ask and items are numbered" {
+    let t = format([Note { text: " Put it back. ", ..lost() }, Note { path: "b.ts", old_name: "HEAD", new_name: "prompt 2", new_from: 4, new_to: 4, lines: ["+x"], text: "Why?" }])
+    assert t.contains("all 2 items") && t.contains("Note: Put it back.\n") && !t.contains("Restore this unless")
+    assert t.contains("## 2. b.ts\n\nWhere: line 4 in prompt 2\n") && t.contains("Note: Why?\n")
+}
+
+test "code containing fences cannot break out of the block" {
+    let t = format([Note { path: "a.md", old_name: "HEAD", new_name: "prompt 1", new_from: 1, new_to: 1, lines: ["+```js"] }])
+    assert t.contains("\n````diff\n+```js\n````\n")
+}

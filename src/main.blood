@@ -1,26 +1,134 @@
 namespace redreel
 
+const W: f32 = 1280.0
+const H: f32 = 820.0
+
+const USAGE: str = "usage:
+  redreel [SESSION.jsonl | PROJECT_FOLDER]    open a session (default: the newest one for this folder)
+  redreel --summary SESSION.jsonl             print counts only
+  redreel --shot OUT.png SESSION.jsonl [KEYS] render without a window, after comma-separated keys
+  redreel --bench-scroll [OUT.png]            measure scrolling 50,000 highlighted lines
+"
+
+priv fn say(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(s) }
+
+priv fn print(s: str) -> u8 needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(s)?; 0 } catch { std.sys.IoError { .. } => 1 }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, ui.WindowHost } {
         let args = std.os.args()
-        if args.len() > 0 && args[0] == "--bench-scroll" {
-            let png = if args.len() > 1 { args[1] } else { "" }
+        let first = if args.len() > 0 { args[0].clone() } else { "" }
+        if first == "--help" || first == "-h" { return print(USAGE) }
+        if first == "--bench-scroll" {
             let naive = redreel.bench.measure(.TokenNodes, 600, "")
-            let cached = redreel.bench.measure(.CachedSpans, 600, png)
-            try { std.sys.Stdio.write_out("token text nodes, lexed per frame:\n${naive}cached spans, flat paint marks:\n${cached}")? } catch { std.sys.IoError { .. } => return 1 }
-            return 0
+            let cached = redreel.bench.measure(.CachedSpans, 600, if args.len() > 1 { args[1] } else { "" })
+            let full = redreel.bench.measure_app(600)
+            return print("token text nodes, lexed per frame:\n${naive}cached spans, flat paint marks:\n${cached}the whole app window:\n${full}")
         }
-        if args.len() > 1 && args[0] == "--summary" {
-            let bytes = std.sys.Fs.read(args[1]) catch { std.sys.IoError { .. } => return 1 }
-            let s = redreel.session.load(bytes)
-            let unknown: u64 = 0
-            let gaps: u64 = 0
-            for c in s.changes {
-                if c.kind is .Unrecorded { gaps += 1 } else if !c.after.known() { unknown += 1 }
-            }
-            try { std.sys.Stdio.write_out("prompts ${s.prompts.len()}, files ${s.files.len()}, changes ${s.changes.len() - gaps} (${unknown} known only as hunks), unrecorded changes ${gaps}, unreadable lines ${s.skipped}\n")? } catch { std.sys.IoError { .. } => return 1 }
-            return 0
+        if first == "--shot" && args.len() < 3 || first == "--summary" && args.len() < 2 { say(USAGE); return 2 }
+        let log = if first == "--shot" { args[2].clone() } else if first == "--summary" { args[1].clone() } else { find_log(first) }
+        if log.is_empty() {
+            say("redreel: no Claude Code session found for this folder. Pass a session file: redreel SESSION.jsonl")
+            return 1
         }
-        0
+        let w = redreel.workspace.open(log) catch { e => { say("redreel: cannot read ${log}: $e"); return 1 } }
+        if first == "--summary" { return print(summary(w.session)) }
+        let state = redreel.app.State.new(move w)
+        if first == "--shot" { return shot(move state, args[1], if args.len() > 3 { args[3] } else { "" }) }
+        window(move state, log)
     }
+}
+
+priv fn find_log(arg: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if arg.ends_with(".jsonl") { return arg.clone() }
+    let folder = std.path.resolve(if arg.is_empty() { "." } else { arg }) catch { _ => return "" }
+    redreel.workspace.newest_log(std.sys.Env.var("HOME") ?? "", folder) ?? ""
+}
+
+priv fn summary(s: redreel.session.Session) -> str {
+    let unknown: u64 = 0
+    let gaps: u64 = 0
+    for c in s.changes {
+        if c.kind is .Unrecorded { gaps += 1 } else if !c.after.known() { unknown += 1 }
+    }
+    "prompts ${s.prompts.len()}, files ${s.files.len()}, changes ${s.changes.len() - gaps} (${unknown} known only as hunks), unrecorded changes ${gaps}, unreadable lines ${s.skipped}\n"
+}
+
+priv fn window(move state: redreel.app.State, log: str) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio } {
+    let sh = ui.Window.open(W, H, "RedReel", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard { min_w_pt: 860.0, min_h_pt: 520.0 })
+    if !sh.is_open() { say("redreel: could not open a window"); return 2 }
+    defer sh.close()
+    let host = sh.host_handle()
+    let scene = ui.Scene.new<redreel.app.Msg>(W, H)
+    // `Window.run_with`, written out: v0.0.25 refuses a callback with effects there (`block_expand`).
+    let (drv, pump) = ui.engine.RunDriver.begin(mut sh, mut scene, 16)
+    loop {
+        match move pump {
+            .Done => break
+            .Draw => {
+                redreel.app.draw(state, mut scene.draft)
+                let (d, p) = ui.engine.RunDriver.after_draw(move drv, mut sh, mut scene, 16)
+                drv = move d
+                pump = move p
+            }
+            .On { msg } => {
+                let cmds = ui.dispatch_prepare(mut scene)
+                let out = handle(host, log, mut state, move msg, move cmds)
+                ui.dispatch_commit(mut scene, move out)
+                pump = .Draw
+            }
+        }
+    }
+    0
+}
+
+/// `update`, then the clipboard or disk work it asked for.
+priv fn handle(host: u64, log: str, mut s: redreel.app.State, move msg: redreel.app.Msg, move cmds: ui.Cmds<redreel.app.Msg>) -> ui.Cmds<redreel.app.Msg> needs { ui.WindowHost, std.sys.Fs } {
+    let out = redreel.app.update(mut s, move msg, move cmds)
+    if std.mem.take(mut s.clipboard) is .Some(text) {
+        if !ui.engine.host_clipboard_write(host, text) { s.toast = "The clipboard refused the text" }
+    }
+    if s.reload {
+        s.reload = false
+        match move try redreel.workspace.open(log) {
+            .Ok(w) => s.replace(move w)
+            .Err(_) => { s.toast = "Could not read the session file again" }
+        }
+    }
+    move out
+}
+
+/// One `KEYS` item: a named key, `text:...` for typing, or a single character.
+priv fn input_of(key: str) -> ui.Input {
+    if key.starts_with("text:") { return .Commit { text: key[5..key.len()].clone() } }
+    if key == "left" { return .Key { key: .Left } }
+    if key == "right" { return .Key { key: .Right } }
+    if key == "enter" { return .Key { key: .Enter } }
+    if key == "esc" { return .Key { key: .Escape } }
+    .Key { key: .Char { ch: if key.is_empty() { 0 } else { key.byte(0).to_u32() } } }
+}
+
+priv fn shot(move s: redreel.app.State, png: str, keys: str) -> u8 needs { ui.WindowHost, std.sys.Stdio } {
+    let sh = ui.Window.open(W, H, "RedReel", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless {})
+    if !sh.is_open() { say("redreel: no Metal surface"); return 2 }
+    defer sh.close()
+    let w = ui.Scene.new<redreel.app.Msg>(W, H)
+    for _ in 0..3u64 { let _ = w.step_host_text_with(s, mut sh, sh.host_text(), redreel.app.draw) }
+    for k in keys.split(",") {
+        if k.is_empty() { continue }
+        w.input_with(mut s, input_of(k), redreel.app.draw, redreel.app.update)
+        let _ = w.step_host_text_with(s, mut sh, sh.host_text(), redreel.app.draw)
+    }
+    // Nothing advances the clock without a window, so finish transitions by hand.
+    for i in 1..90u64 {
+        w.input_with(mut s, .Tick { now_ns: std.perf.now_ns() + i * 16_000_000 }, redreel.app.draw, redreel.app.update)
+        let _ = w.step_host_text_with(s, mut sh, sh.host_text(), redreel.app.draw)
+    }
+    w.invalidate()
+    let kind = w.step_host_text_with(s, mut sh, sh.host_text(), redreel.app.draw)
+    let _ = sh.present_offscreen(mut w, kind, false)
+    if s.clipboard is .Some(t) { let _ = print(t) }
+    if sh.screenshot(png) { 0 } else { say("redreel: could not write ${png}"); 1 }
 }

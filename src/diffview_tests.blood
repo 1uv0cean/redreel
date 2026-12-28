@@ -1,0 +1,53 @@
+namespace redreel.diffview
+
+priv fn demo() -> redreel.workspace.Workspace needs { std.sys.Fs } fails { std.sys.IoError } { redreel.workspace.open("fixtures/demo-session.jsonl")? }
+
+priv fn view(ss: Vec<Section>) -> Diff { build(ss, []) }
+
+test "rows carry matching line numbers and code on both sides" {
+    let old = redreel.session.Body.Text("1\n2\n3\n4\n5\n6\n7\n8\n9\n")
+    let new = redreel.session.Body.Text("1\n2\n3\n4\nX\nY\n6\n7\n8\n9\n")
+    let d = view([section("a.txt", "", old, new)])
+    let seen = ""
+    for r in d.rows {
+        if r.kind is .Context | .Added | .Removed { seen.push("${r.old_no}:${r.new_no}:${d.code.line(r.at)} ") }
+    }
+    assert seen == "2:2:2 3:3:3 4:4:4 5:0:5 0:5:X 0:6:Y 6:7:6 7:8:7 8:9:8 "
+    assert d.hunks.len() == 1 && d.rows[d.hunks[0].first].kind == RowKind.Removed && d.rows[d.hunks[0].last].new_no == 6
+}
+
+test "close hunks never repeat a context line" {
+    let old = redreel.session.Body.Text("a\nb\nc\nd\ne\nf\n")
+    let d = view([section("a", "", old, redreel.session.Body.Text("A\nb\nc\nd\ne\nF\n"))])
+    let ctx: u64 = 0
+    for r in d.rows { if r.kind is .Context { ctx += 1 } }
+    assert d.hunks.len() == 2 && ctx == 4
+}
+
+test "the prompt view separates the formatter run from the recorded edit" {
+    provide { std.sys.Host } {
+        let ss = prompt_sections(demo()?, 2)
+        assert ss.len() == 2 && ss[0].tag == OUTSIDE && ss[1].tag == "" && ss[0].path == "src/cart.ts"
+    }
+}
+
+test "the review view leads with the reverted error handling" {
+    provide { std.sys.Host } {
+        let w = demo()?
+        let (ss, unknown) = review_sections(w, w.mark(2), 4)
+        let d = view(ss)
+        assert unknown == 0 && d.paths[0] == "src/api/user.ts"
+        let h = d.hunks[0]
+        assert h.status is .Some(st) && st is .Reverted
+        assert h.last - h.first == 2 && d.code.line(d.rows[h.first].at) == "  if (!res.ok) {"
+        // And the two-point view cannot show it.
+        for s in head_sections(w, 4) { assert s.path != "src/api/user.ts" }
+    }
+}
+
+test "hunks without full contents still show, with recorded numbers" {
+    let raw: Vec<redreel.session.Hunk> = [redreel.session.Hunk { old_start: 5, old_lines: 2, new_start: 5, new_lines: 2, lines: [" a", "-b", "+c"] }]
+    let d = view([Section { path: "x.zzz", raw }])
+    assert d.hunks.len() == 1 && d.rows.len() == 5
+    assert d.rows[3].old_no == 6 && d.rows[4].new_no == 6 && d.hunks[0].first == 3 && d.hunks[0].last == 4
+}

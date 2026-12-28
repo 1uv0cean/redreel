@@ -1,0 +1,70 @@
+/// The text `Copy for agent` puts on the clipboard. Pure: notes in, prompt out.
+namespace redreel.export
+
+pub struct Note {
+    pub path: str
+    /// "Reverted since review" and the like, or "" outside a review.
+    pub status: str = ""
+    /// What the old and new sides are, such as "the reviewed version (prompt 3)".
+    pub old_name: str
+    pub new_name: str
+    /// 1-based inclusive line ranges; 0 when no line of that side was picked.
+    pub old_from: u64 = 0
+    pub old_to: u64 = 0
+    pub new_from: u64 = 0
+    pub new_to: u64 = 0
+    /// The current line the picked removed lines used to follow.
+    pub after: u64 = 0
+    /// Code with its ' ', '-' or '+' prefix.
+    pub lines: Vec<str>
+    pub text: str = ""
+    /// The baseline is a real Git HEAD, not the session start.
+    pub git: bool = true
+}
+
+pub fn Note.reverted(n: Note) -> bool { n.status.starts_with("Reverted") }
+
+priv fn range(from: u64, to: u64) -> str { if from == to { "line ${from}" } else { "lines ${from}-${to}" } }
+
+pub fn Note.place(n: Note) -> str {
+    let parts: Vec<str> = []
+    if n.new_from > 0 { parts.push("${range(n.new_from, n.new_to)} in ${n.new_name}") }
+    if n.old_from > 0 { parts.push("${range(n.old_from, n.old_to)} in ${n.old_name}") }
+    std.text.join(parts, ", ")
+}
+
+/// A fence longer than any backtick run inside, so quoted code cannot end the block early.
+priv fn fence(lines: Vec<str>) -> str {
+    let most: u64 = 2
+    for l in lines {
+        let run: u64 = 0
+        for i in 0..l.len() {
+            if l.byte(i) == '`' { run += 1; most = std.num.max(most, run) } else { run = 0 }
+        }
+    }
+    let out = ""
+    for _ in 0..most + 1 { out.push("`") }
+    out
+}
+
+pub fn format(notes: Vec<Note>) -> str {
+    let out = if notes.len() == 1 { "Review feedback on your changes. Please address it.\n" } else { "Review feedback on your changes. Please address all ${notes.len()} items.\n" }
+    for i in 0..notes.len() {
+        let n = notes[i]
+        out.push("\n## ${i + 1}. ${n.path}")
+        if !n.status.is_empty() { out.push(" (${n.status.replace("Reverted", "reverted").replace("Rewritten", "rewritten").replace("New", "new").replace("Moved", "moved")})") }
+        out.push("\n\nWhere: ${n.place()}\n")
+        if n.reverted() {
+            out.push("I had already reviewed this change. ")
+            out.push(if n.git { "It is back to what HEAD has, so `git diff HEAD` does not show the loss.\n" } else { "It is back to how the file was when the session started.\n" })
+        }
+        if n.old_from > 0 && n.new_from == 0 {
+            out.push(if n.after > 0 { "The removed lines came right after current line ${n.after}.\n" } else { "The removed lines were at the top of the file.\n" })
+        }
+        let f = fence(n.lines)
+        out.push("\n${f}diff\n${std.text.join(n.lines, "\n")}\n${f}\n")
+        if !n.text.trim().is_empty() { out.push("\nNote: ${n.text.trim()}\n") }
+        else if n.reverted() { out.push("\nNote: Restore this unless you removed it on purpose. If so, say why.\n") }
+    }
+    out
+}

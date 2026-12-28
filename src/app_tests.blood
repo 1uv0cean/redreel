@@ -1,0 +1,83 @@
+namespace redreel.app
+
+priv fn demo() -> State needs { std.sys.Fs } fails { std.sys.IoError } { State.new(redreel.workspace.open("fixtures/demo-session.jsonl")?) }
+
+/// Sends real key events through the scene, the way the window does.
+priv fn press(mut w: ui.Scene<Msg>, mut s: State, keys: str) {
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    for k in keys.split(",") {
+        let e: ui.Input = if k == "left" { .Key { key: .Left } } else if k == "right" { .Key { key: .Right } }
+            else if k == "enter" { .Key { key: .Enter } } else if k == "esc" { .Key { key: .Escape } }
+            else if k.starts_with("text:") { .Commit { text: k[5..k.len()].clone() } }
+            else { .Key { key: .Char { ch: k.byte(0).to_u32() } } }
+        w.input_with(mut s, e, draw, update)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    }
+}
+
+test "only the prompt that removed reviewed work is flagged" {
+    provide { std.sys.Host } {
+        let s = demo()?
+        let w = ui.Scene.new<Msg>(1280.0, 820.0)
+        assert s.pos == 4
+        press(mut w, mut s, "left,left,r")
+        assert s.pos == 2 && s.checkpoint.is_some()
+        let flags = [t.reverted for t in s.ticks]
+        assert flags == [0, 0, 0, 1, 0]
+        press(mut w, mut s, "r")
+        assert s.checkpoint.is_none() && s.ticks[3].reverted == 0
+    }
+}
+
+test "keys walk prompts and hunks and stop at the ends" {
+    provide { std.sys.Host } {
+        let s = demo()?
+        let w = ui.Scene.new<Msg>(1280.0, 820.0)
+        press(mut w, mut s, "right,right")
+        assert s.pos == 4 && s.hunk == 0
+        press(mut w, mut s, "j,j,j,j,j,j")
+        assert s.hunk + 1 == s.diff.hunks.len() && s.hunk > 0
+        press(mut w, mut s, "k,k,k,k,k,k")
+        assert s.hunk == 0
+        press(mut w, mut s, "left,left,left,left,left,left")
+        assert s.pos == 0
+    }
+}
+
+test "a note typed on a reverted hunk is copied, shown and deleted" {
+    provide { std.sys.Host } {
+        let s = demo()?
+        let w = ui.Scene.new<Msg>(1280.0, 820.0)
+        press(mut w, mut s, "left,left,r,right,2")
+        let rows = s.diff.rows.len()
+        // The letters are shortcuts too; while typing they must stay text.
+        press(mut w, mut s, "c,text:jkr12 keep this,enter")
+        assert s.notes.len() == 1 && s.notes[0].text == "jkr12 keep this" && s.pos == 3 && s.draft.is_none()
+        assert s.diff.rows.len() == rows + 1
+        press(mut w, mut s, "y")
+        let text = s.clipboard ?? ""
+        assert text.contains("src/api/user.ts") && text.contains("if (!res.ok) {") && text.contains("jkr12 keep this")
+        let _ = update(mut s, .DeleteNote { ix: 0 }, ui.Cmds.new<Msg>())
+        assert s.notes.len() == 0 && s.diff.rows.len() == rows
+    }
+}
+
+test "reloading keeps the checkpoint, the notes and the flags" {
+    provide { std.sys.Host } {
+        let s = demo()?
+        let w = ui.Scene.new<Msg>(1280.0, 820.0)
+        press(mut w, mut s, "left,left,r,right,2,c,text:x,enter")
+        s.replace(redreel.workspace.open("fixtures/demo-session.jsonl")?)
+        assert s.pos == 3 && s.notes.len() == 1 && s.ticks[3].reverted == 1 && s.diff.hunks.len() > 0
+    }
+}
+
+test "an empty log has nothing to select, mark or copy" {
+    provide { std.sys.Host } {
+        let s = State.new(redreel.workspace.from_session(redreel.session.parse("")))
+        let w = ui.Scene.new<Msg>(1280.0, 820.0)
+        press(mut w, mut s, "left,right,j,k,r,2,3,c,y")
+        assert s.checkpoint.is_none() && s.clipboard.is_none() && s.draft.is_none()
+    }
+}

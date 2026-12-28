@@ -139,9 +139,9 @@ priv fn between(s: str, open: str, close: str) -> str {
     s[a..b]
 }
 
-priv fn read_hunks(c: std.json.Cursor) -> Vec<Hunk> fails { std.json.Bad } {
+priv fn read_hunks(list: std.json.Cursor) -> Vec<Hunk> fails { std.json.Bad } {
     let out: Vec<Hunk> = []
-    let c = c.clone()
+    let c = list
     while c.next_elem()? is .Some(h) {
         let lines: Vec<str> = []
         let ls = h.field("lines")?

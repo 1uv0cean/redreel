@@ -107,3 +107,33 @@ pub fn measure(mode: Mode, frames: u64, png: str) -> str needs { ui.WindowHost }
     if png.len() > 0 { out.push("  png ${png}: ${sh.screenshot(png)}\n") }
     out
 }
+
+/// The same scroll through the real app: one prompt that wrote a 50,000-line file.
+pub fn measure_app(frames: u64) -> str needs { ui.WindowHost, std.sys.Fs } {
+    let text = std.text.join(source(LINES), "\n")
+    let log = "{\"type\":\"user\",\"promptId\":\"p\",\"message\":{\"content\":\"bench\"}}\n{\"type\":\"user\",\"promptId\":\"p\",\"toolUseResult\":{\"type\":\"create\",\"filePath\":\"/bench/a.ts\",\"content\":${std.json.encode(text)},\"structuredPatch\":[]}}\n"
+    let t0 = std.perf.now_ns()
+    let s = redreel.app.State.new(redreel.workspace.from_session(redreel.session.parse(log)))
+    let open_ms = (std.perf.now_ns() - t0) / 1_000_000
+    let sh = ui.Window.open(W, H, "redreel bench", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless {})
+    if !sh.is_open() { return "  no Metal surface: could not open a headless window\n" }
+    defer sh.close()
+    let w = ui.Scene.new<redreel.app.Msg>(W, H)
+    let cpu: Vec<u64> = []
+    let total: Vec<u64> = []
+    for f in 0..frames + 20 {
+        let dy = if f % 10 == 9 { 90_000.0 } else { 57.0 }
+        let _ = redreel.app.update(mut s, .Scroll { dx: 0.0, dy, h: 600.0 }, ui.Cmds.new<redreel.app.Msg>())
+        w.invalidate()
+        let a = std.perf.now_ns()
+        let kind = w.step_host_text_with(s, mut sh, sh.host_text(), redreel.app.draw)
+        let b = std.perf.now_ns()
+        let _ = sh.present_offscreen(mut w, kind, false)
+        let c = std.perf.now_ns()
+        if f >= 20 { cpu.push((b - a) / 1000); total.push((c - a) / 1000) }
+    }
+    let out = "  rows ${s.diff.rows.len()}, frames ${frames}, parse and open ${open_ms} ms\n"
+    out.push(line("build+layout+encode", cpu))
+    out.push(line("plus offscreen GPU render, waited on", total))
+    out
+}
