@@ -11,5 +11,69 @@ A native macOS (Apple Silicon) GPU workbench written in [Blood](https://blood-la
 
 ## Status
 
-Early v0.1 prototype targeting Blood `v0.0.25` on macOS 15+ (Apple Silicon).
-See [PLAN.md](./PLAN.md) for the v0.1 architecture, performance gate, and milestones.
+v0.1 prototype for Blood `v0.0.25`, built and tested on an Apple M3 Mac. It reads Claude Code session logs only.
+See [PLAN.md](./PLAN.md) for the architecture and milestones.
+
+## Build and run
+
+You need the Blood `v0.0.25` toolchain on your `PATH`. The first build downloads Blood's own packages. The built app opens no network connections.
+
+```sh
+blood check
+blood test
+blood build redreel.main -o target/redreel
+
+./target/redreel fixtures/demo-session.jsonl   # the synthetic demo session
+./target/redreel path/to/project               # the newest Claude Code session for that folder
+./target/redreel                               # the same, for the current folder
+```
+
+Other commands:
+
+| Command | What it does |
+| --- | --- |
+| `redreel --summary SESSION.jsonl` | Prints counts only, never content |
+| `redreel --shot OUT.png SESSION.jsonl [KEYS]` | Renders without a window after comma-separated keys, for example `left,left,r,right,2` |
+| `redreel --bench-scroll [OUT.png]` | Runs the 50,000-line scroll benchmark |
+
+## Using it
+
+1. Scrub to the last prompt you trust and press `R` to mark it reviewed.
+2. Move forward. Prompts that undid reviewed work turn red, and **Since review** lists the hunks as `Reverted`, `Rewritten`, `Moved` or `New`.
+3. Press `C` to write a note on the selected lines, then `Y` to copy every note for your agent.
+
+| Key | Action |
+| --- | --- |
+| `←` `→` or `H` `L` | Previous or next prompt |
+| `J` `K` | Next or previous hunk |
+| `R` | Mark this point reviewed, or clear it |
+| `1` `2` `3` | This prompt, Since review, vs HEAD |
+| Click, Shift-click | Select a line or a range |
+| `C`, then `Enter` or `Esc` | Write a note, then save or cancel |
+| `Y` or `⌘C` | Copy for agent |
+| `⌘R` | Read the log and files again |
+
+Without a Git repository, the start of the session stands in for `HEAD`.
+
+## Measured scroll cost
+
+One run of `--bench-scroll` on an Apple M3: 50,000 highlighted lines, 600 frames, 1200×800 pt at 2x. Every tenth frame jumps far away in the file. These are offscreen timings, **not on-screen frame rates**.
+
+| | p50 | p95 | p99 | max |
+| --- | --- | --- | --- | --- |
+| Text node per token, lexed every frame: build, layout, encode | 643 µs | 723 µs | 742 µs | 879 µs |
+| Highlighting cached, painted as flat marks: build, layout, encode | 99 µs | 162 µs | 262 µs | 285 µs |
+| Whole app window: build, layout, encode | 150 µs | 183 µs | 341 µs | 1010 µs |
+| Whole app window, plus waiting for the GPU | 3.9 ms | 6.1 ms | 7.1 ms | 8.4 ms |
+
+RedReel uses the cached form. Highlighting 50,000 lines up front took 36 ms. GPU times vary between runs.
+
+## Known limits
+
+- The checkpoint and notes live in memory. They survive `⌘R` but not quitting.
+- Logs do not record what shell commands did to files. RedReel infers those changes from gaps between recorded edits and marks them **unrecorded**.
+- When a log does not prove a file's full contents, only its recorded hunks are shown, and the file is counted as not comparable.
+- Moves are detected only for whole blocks. Notebook edits are not read.
+- Wide characters such as Korean or Japanese can drift from the column grid in code rows.
+- Code rows are painted directly, so screen readers cannot read them yet.
+- Some Git storage formats, such as reftable, are not supported. RedReel says so and falls back to the session start.
