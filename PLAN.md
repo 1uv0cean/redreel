@@ -46,6 +46,8 @@ RedReel fuses two complementary workflows into one native macOS GPU app written 
 - Unverified performance claims (do not claim "120fps" without measured numbers)
 - Any network calls or writing to user session logs
 
+v0.2 added Codex logs and live updates while a session is open. The other non-goals still hold.
+
 ## Privacy Rules
 
 - Strictly read-only on user session logs and Git repos (checkpoint state lives only in RedReel's own local state directory or memory).

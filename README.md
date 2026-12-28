@@ -13,8 +13,26 @@ A native macOS (Apple Silicon) GPU workbench written in [Blood](https://blood-la
 
 ## Status
 
-v0.1 prototype for Blood `v0.0.25`, built and tested on an Apple M3 Mac. It reads Claude Code session logs only.
+v0.2, built with Blood `v0.0.25` and tested on one Apple M3 Mac. It reads Claude Code and Codex sessions.
 See [PLAN.md](./PLAN.md) for the architecture and milestones.
+
+## Install
+
+You need macOS 15 or later on Apple Silicon.
+
+```sh
+curl -fL -o /tmp/redreel.zip https://github.com/1uv0cean/redreel/releases/download/v0.2.0/redreel-0.2.0-arm64.zip
+ditto -x -k /tmp/redreel.zip /Applications
+```
+
+Open RedReel from Spotlight to see your newest session. To start it from a project folder instead, link the command:
+
+```sh
+sudo mkdir -p /usr/local/bin
+sudo ln -s /Applications/RedReel.app/Contents/MacOS/redreel /usr/local/bin/redreel
+```
+
+The app is not notarized by Apple yet. If you download the zip with a browser, macOS blocks it until you choose **Open Anyway** in System Settings > Privacy & Security.
 
 ## Build and run
 
@@ -26,8 +44,10 @@ blood test
 blood build redreel.main -o target/redreel
 
 ./target/redreel fixtures/demo-session.jsonl   # the synthetic demo session
-./target/redreel path/to/project               # the newest Claude Code session for that folder
-./target/redreel                               # the same, for the current folder
+./target/redreel path/to/project               # the newest Claude Code or Codex session for that folder
+./target/redreel                               # the same for the current folder, or else your newest session
+
+packaging/package.sh                           # target/RedReel.app and a zip of it
 ```
 
 Other commands:
@@ -56,10 +76,14 @@ Other commands:
 | `Y` or `⌘C` | Copy for agent |
 | `A` | Copy every reverted hunk in this view, with your notes |
 | `U` | Undo the last checkpoint or note change; again to redo |
-| `S` | Choose another session from the same folder |
+| `S` | Choose another session: this project first, then all others |
 | `⌘R` | Read the log and files again |
 
 Click a bar in the timeline to jump to that prompt. Times are on your computer's clock. A note you are writing stays open while you move around.
+
+An open session updates by itself, usually within a few seconds, while the agent works. Your place, checkpoint and notes stay as they are.
+
+`Reverted` means the code went back to what it was when the session began. RedReel takes that from the log, or from the commit that was current at the time. Edits by subagents count toward the prompt that started them. Files in other repositories and worktrees are compared with their own repository.
 
 Without a Git repository, the start of the session stands in for `HEAD`.
 
@@ -89,6 +113,8 @@ RedReel uses the cached form. Highlighting 50,000 lines up front took 36 ms. GPU
 - If two windows show the same session, the last one to save wins.
 - Logs do not record what shell commands did to files. RedReel infers those changes from gaps between recorded edits and marks them **unrecorded**.
 - When a log does not prove a file's full contents, only its recorded hunks are shown, and the file is counted as not comparable.
+- This is common in Codex sessions, because Codex logs only the changed lines. RedReel needs the file or its repository to still be there to work out the rest.
+- Codex compresses older logs to `.zst`. RedReel does not read those, and it shows a file Codex renamed under its old name.
 - Moves are detected only for whole blocks. Notebook edits are not read.
 - Wide characters such as Korean or Japanese can drift from the column grid in code rows.
 - Code rows are painted directly, so screen readers cannot read them yet.
