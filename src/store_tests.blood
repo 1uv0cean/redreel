@@ -2,20 +2,20 @@ namespace redreel.store
 
 const LOG: str = "fixtures/demo-session.jsonl"
 
-priv fn start(file: str) -> (redreel.app.State, str) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn start(file: str) -> (redreel.app.State, str) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
     let s = redreel.app.State.new(redreel.workspace.open(LOG)?)
     let (saved, warning) = load(file)
     if saved is .Some(x) { s.restore(x.clone()) }
     (move s, warning)
 }
 
-priv fn act(mut s: redreel.app.State, move msg: redreel.app.Msg, file: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn act(mut s: redreel.app.State, move msg: redreel.app.Msg, file: str) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
     let _ = redreel.app.update(mut s, move msg, ui.Cmds.new<redreel.app.Msg>())
-    if s.dirty { s.dirty = false; save(file, s.checkpoint, s.notes)? }
+    if s.dirty { save(file, s.checkpoint, s.notes, s.marked)?; s.dirty = false; s.marked = false }
 }
 
 /// Prompt 3 reviewed, and a note on the error handling prompt 4 removed.
-priv fn review(file: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn review(file: str) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
     let (s, _) = start(file)?
     act(mut s, .Goto { pos: 2 }, file)?
     act(mut s, .ToggleReviewed, file)?
@@ -75,7 +75,11 @@ test "a missing file is silent and an unusable one is kept aside" {
         let (none, quiet) = load(file)
         assert none.is_none() && quiet == ""
         review(file)?
-        let good = std.sys.Fs.read_text(file)?
+        // The one-file form older versions wrote: checkpoint and notes together.
+        let (all, _) = load(file)
+        let .Some(x) = all else { assert false; return }
+        let good = std.json.encode(x)
+        std.sys.Fs.remove(mark_file(file))?
         for bad in ["", "{", "[]", "{\"version\":1}", good[0..good.len() / 2].clone(), good.replace("\"version\":1", "\"version\":99")] {
             std.sys.write_text(file, bad)?
             let (s, warning) = start(file)?
@@ -98,5 +102,42 @@ test "the state file depends on the resolved log path and the folder on XDG, the
         assert file_of("/s", LOG)? != file_of("/s", "README.md")?
         assert dir_of("/x", "/h") == "/x/redreel" && dir_of("", "/h") == "/h/.local/state/redreel"
         assert dir_of("rel", "/h") == "/h/.local/state/redreel" && dir_of("", "") == ""
+    }
+}
+
+test "an older one-file review is read, and moves to two files without losing anything" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("redreel")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let file = "${t.path()}/x.json"
+        review(file)?
+        let (all, _) = load(file)
+        let .Some(x) = all else { assert false; return }
+        std.sys.write_text(file, std.json.encode(x))?
+        std.sys.Fs.remove(mark_file(file))?
+        let (s, _) = start(file)?
+        assert s.checkpoint.is_some() && s.notes.len() == 1
+        // Only the notes change, yet the checkpoint must be kept.
+        act(mut s, .DeleteNote { ix: 0 }, file)?
+        let (again, _) = start(file)?
+        assert again.checkpoint.is_some() && again.notes.len() == 0
+        assert std.sys.Fs.stat(mark_file(file))?.mode & 0o077 == 0
+    }
+}
+
+test "saving a note leaves the checkpoint file alone, and one broken file spares the other" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("redreel")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let file = "${t.path()}/x.json"
+        review(file)?
+        let before = std.sys.Fs.stat(mark_file(file))?.inode
+        let (s, _) = start(file)?
+        act(mut s, .DeleteNote { ix: 0 }, file)?
+        act(mut s, .Undo, file)?
+        assert std.sys.Fs.stat(mark_file(file))?.inode == before
+        std.sys.write_text(mark_file(file), "{")?
+        let (left, warning) = start(file)?
+        assert left.notes.len() == 1 && left.checkpoint.is_none() && !warning.is_empty()
     }
 }

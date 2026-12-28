@@ -132,11 +132,15 @@ pub fn blocks(es: Vec<diff.Edit>) -> Vec<Hunk> {
     out
 }
 
-/// Turns Reverted and Rewritten hunks whose whole removed block reappears among lines added since
-/// the checkpoint, in any file, into Moved. Indentation may differ.
+/// Where a block went: the review and hunk it left, then the file and line it is at now.
+@derive(Copy)
+struct Move { f: u64, h: u64, file: u64, line: u64 }
+
+/// Reverted and Rewritten hunks whose whole removed block reappears among lines added since the
+/// checkpoint, in any file. Indentation may differ.
 /// ponytail: whole blocks only, first match wins; match line by line if split moves matter.
-pub fn mark_moves(mut fs: Vec<FileReview>) {
-    let found: Vec<(u64, u64, u64, u64)> = []
+priv fn moves(fs: Vec<FileReview>) -> Vec<Move> {
+    let out: Vec<Move> = []
     for f in 0..fs.len() {
         for h in 0..fs[f].hunks.len() {
             let a = fs[f].hunks[h]
@@ -146,13 +150,18 @@ pub fn mark_moves(mut fs: Vec<FileReview>) {
             for l in gone { weight += l.len() }
             // Too little text to call it the same code: "}" and "return" are everywhere.
             if weight < 20 { continue }
-            if find_block(fs, f, h, gone) is .Some(at) { found.push((f, h, at.0, at.1)) }
+            if find_block(fs, f, h, gone) is .Some(at) { out.push(Move { f, h, file: at.0, line: at.1 }) }
         }
     }
-    for m in found {
-        fs[m.0].hunks[m.1].status = .Moved
-        fs[m.0].hunks[m.1].moved_file = m.2
-        fs[m.0].hunks[m.1].moved_line = m.3
+    out
+}
+
+/// Turns the hunks found by `moves` into Moved.
+pub fn mark_moves(mut fs: Vec<FileReview>) {
+    for m in moves(fs) {
+        fs[m.f].hunks[m.h].status = .Moved
+        fs[m.f].hunks[m.h].moved_file = m.file
+        fs[m.f].hunks[m.h].moved_line = m.line
     }
 }
 
@@ -190,22 +199,51 @@ priv fn find_block(fs: Vec<FileReview>, skip_file: u64, skip_hunk: u64, gone: Ve
     .None
 }
 
-/// Reviews every file. An index absent from any of the three snapshots, or `.Unknown` there, is
+/// A review that follows Current along the timeline and compares again only the files that differ
+/// from the last look. One tracker serves one pair of HEAD and Reviewed.
+pub struct Tracker { priv seen: Vec<redreel.session.Body>, priv fs: Vec<FileReview>, pub unknown: u64 = 0 }
+
+pub fn Tracker.new() -> Tracker { Tracker { seen: [], fs: [] } }
+
+/// Moves to `current`. A file absent from any of the three snapshots, or `.Unknown` there, is
 /// left out and counted: a guess would show reversions that never happened.
-pub fn review(heads: Vec<redreel.session.Body>, reviewed: Vec<redreel.session.Body>, current: Vec<redreel.session.Body>) -> (Vec<FileReview>, u64) {
-    let out: Vec<FileReview> = []
-    let unknown: u64 = 0
+pub fn Tracker.follow(mut t: Tracker, heads: Vec<redreel.session.Body>, reviewed: Vec<redreel.session.Body>, current: Vec<redreel.session.Body>) {
+    t.unknown = 0
     for i in 0..current.len() {
-        if i >= heads.len() || i >= reviewed.len() || !heads[i].known() || !reviewed[i].known() || !current[i].known() {
-            unknown += 1
-            continue
+        if i >= t.fs.len() {
+            t.fs.push(FileReview { file: i, reviewed: [], current: [], hunks: [] })
+            t.seen.push(.Unknown)
         }
-        if reviewed[i].same(current[i]) { continue }
-        let f = compare(i, heads[i].text(), reviewed[i].text(), current[i].text())
-        if f.hunks.len() > 0 { out.push(move f) }
+        let usable = i < heads.len() && i < reviewed.len() && heads[i].known() && reviewed[i].known() && current[i].known()
+        if !usable { t.unknown += 1 }
+        if t.seen[i] == current[i] { continue }
+        t.seen[i] = current[i].clone()
+        t.fs[i] = if usable && !reviewed[i].same(current[i]) { compare(i, heads[i].text(), reviewed[i].text(), current[i].text()) }
+            else { FileReview { file: i, reviewed: [], current: [], hunks: [] } }
     }
+}
+
+/// How many reversions there are now, not counting code that only moved.
+pub fn Tracker.reverted(t: Tracker) -> u64 {
+    let n = count(t.fs, .Reverted)
+    if n == 0 { return 0 }
+    for m in moves(t.fs) { if t.fs[m.f].hunks[m.h].status is .Reverted { n -= 1 } }
+    n
+}
+
+/// The files with changes since the checkpoint.
+pub fn Tracker.files(t: Tracker) -> Vec<FileReview> {
+    let out: Vec<FileReview> = []
+    for f in t.fs { if f.hunks.len() > 0 { out.push(f.clone()) } }
     mark_moves(mut out)
-    (move out, unknown)
+    out
+}
+
+/// Reviews every file once.
+pub fn review(heads: Vec<redreel.session.Body>, reviewed: Vec<redreel.session.Body>, current: Vec<redreel.session.Body>) -> (Vec<FileReview>, u64) {
+    let t = Tracker.new()
+    t.follow(heads, reviewed, current)
+    (t.files(), t.unknown)
 }
 
 pub fn count(fs: Vec<FileReview>, s: Status) -> u64 {

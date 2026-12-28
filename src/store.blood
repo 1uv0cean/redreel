@@ -25,9 +25,27 @@ pub fn file_of(dir: str, log: str) -> str needs { std.sys.Fs } fails { std.sys.I
     "${dir}/${std.text.to_hex(sum)}.json"
 }
 
+/// The checkpoint has its own file: it holds whole copies of the reviewed files, and a note must
+/// not rewrite those.
+priv fn mark_file(file: str) -> str { "${file}.checkpoint" }
+
 /// What was saved, and a warning when a file is there but cannot be used. Such a file is moved
 /// aside, so the next save does not destroy it.
 pub fn load(file: str) -> (Option<Saved>, str) needs { std.sys.Fs } {
+    let (main, warning) = load_one(file)
+    let (mark, bad) = load_one(mark_file(file))
+    if !bad.is_empty() { warning = bad }
+    // Older versions kept the checkpoint in the main file; one without its own file still counts.
+    match move mark {
+        .Some(m) => {
+            let notes: Vec<redreel.export.Note> = if main is .Some(x) { x.notes.clone() } else { [] }
+            (.Some(Saved { version: VERSION, checkpoint: m.checkpoint.clone(), notes }), warning)
+        }
+        .None => (move main, warning)
+    }
+}
+
+priv fn load_one(file: str) -> (Option<Saved>, str) needs { std.sys.Fs } {
     try {
         if !std.sys.Fs.exists(file)? { return (.None, "") }
         let saved = std.json.decode<Saved>(std.sys.Fs.read_text(file)?)?
@@ -41,13 +59,18 @@ pub fn load(file: str) -> (Option<Saved>, str) needs { std.sys.Fs } {
     (.None, if kept { "Your saved review was unreadable. Kept as a .bad file, starting clean" } else { "Your saved review was unreadable, starting clean" })
 }
 
-/// Replaces the file in one step. It holds copies of reviewed code, so only the user can read it.
+/// Replaces each file in one step. They hold copies of reviewed code, so only the user can read
+/// them. The checkpoint is written only when it changed, or when it has no file of its own yet.
 // ponytail: two windows on one session overwrite each other, last save wins. Merge if that is ever used.
-pub fn save(file: str, checkpoint: Option<redreel.workspace.Checkpoint>, notes: Vec<redreel.export.Note>) needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn save(file: str, checkpoint: Option<redreel.workspace.Checkpoint>, notes: Vec<redreel.export.Note>, marked: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
     let dir = std.path.parent(file) ?? "/"
     if !std.sys.Fs.exists(dir)? {
         std.sys.Fs.make_dir_all(std.path.parent(dir) ?? "/")?
         std.sys.Fs.create_dir_mode(dir, 0o700)?
     }
-    std.sys.write_text(file, std.json.encode(Saved { version: VERSION, checkpoint: checkpoint.clone(), notes: notes.clone() }))?
+    // First, so an old main file never loses its checkpoint before the new file has it.
+    if marked || !std.sys.Fs.exists(mark_file(file))? {
+        std.sys.write_text(mark_file(file), std.json.encode(Saved { version: VERSION, checkpoint: checkpoint.clone(), notes: [] }))?
+    }
+    std.sys.write_text(file, std.json.encode(Saved { version: VERSION, checkpoint: .None, notes: notes.clone() }))?
 }

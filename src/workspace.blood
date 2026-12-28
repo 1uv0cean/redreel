@@ -91,11 +91,17 @@ priv fn untouched_changes(h: Head, known: Vec<str>) -> Vec<str> needs { std.sys.
     out
 }
 
-pub fn open(log: str) -> Workspace needs { std.sys.Fs } fails { std.sys.IoError } {
+/// "HH:MM" on this computer's clock for the log's UTC time, or "" when it is not a time.
+pub fn local_clock(time: str) -> str needs { std.sys.Clock } {
+    try { std.time.format_civil(std.time.local(std.time.parse_rfc3339(time)?)?, "%H:%M") } catch { _ => "" }
+}
+
+pub fn open(log: str) -> Workspace needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     from_session(redreel.session.parse(std.sys.Fs.read(log)?))
 }
 
-pub fn from_session(move s: redreel.session.Session) -> Workspace needs { std.sys.Fs } {
+pub fn from_session(move s: redreel.session.Session) -> Workspace needs { std.sys.Fs, std.sys.Clock } {
+    for i in 0..s.prompts.len() { s.prompts[i].clock = local_clock(s.prompts[i].time) }
     let has_tree = !s.cwd.is_empty() && (std.sys.Fs.exists(s.cwd) ?? false)
     let head_note = ""
     let head: Option<Head> = .None
@@ -184,4 +190,40 @@ pub fn newest_log(home: str, dir: str) -> Option<str> needs { std.sys.Fs } {
         if best.is_none() || at.modified.ns > newest { best = .Some(path); newest = at.modified.ns }
     }
     best
+}
+
+/// One session log to choose from.
+pub struct LogRef { pub path: str, pub title: str, pub when: str, pub modified: i64 }
+
+const MAX_LOGS: u64 = 200
+const HEAD_BYTES: u64 = 65_536
+
+/// The session logs in the folder of `log`, newest first, each named by its first prompt.
+pub fn logs_beside(log: str) -> Vec<LogRef> needs { std.sys.Fs, std.sys.Clock } {
+    let folder = std.path.parent(log) ?? "."
+    let out: Vec<LogRef> = []
+    for e in std.sys.Fs.list(if folder.is_empty() { "." } else { folder }) ?? [] {
+        if !e.name.ends_with(".jsonl") { continue }
+        let path = std.path.join(folder, e.name)
+        let at = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => continue }
+        let when = try { std.time.format_civil(std.time.local(at.modified)?, "%Y-%m-%d %H:%M") } catch { _ => "" }
+        out.push(LogRef { path, title: "", when, modified: at.modified.ns })
+    }
+    out.sort_by({ a, b => b.modified.cmp(a.modified) })
+    if out.len() > MAX_LOGS { out.truncate(MAX_LOGS) }
+    for i in 0..out.len() { out[i].title = title_of(out[i].path) }
+    out
+}
+
+/// The first prompt near the start of a log. Logs can be huge, so only the start is read.
+priv fn title_of(path: str) -> str needs { std.sys.Fs } {
+    let head = std.bytes.Bytes.new()
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        let got = try std.sys.Fs.read_at(fd, 0, HEAD_BYTES, mut head)
+        std.sys.Fs.close(move fd)?
+        let _ = move got?
+    } catch { std.sys.IoError { .. } => return "" }
+    for p in redreel.session.parse(head).prompts { if !p.text.is_empty() { return p.text.clone() } }
+    ""
 }

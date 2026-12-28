@@ -17,7 +17,7 @@ pub struct Row {
     pub hunk: u64 = 0
     pub old_no: u64 = 0
     pub new_no: u64 = 0
-    /// Line in `Diff.code`, or index into `Diff.labels` for File, Hunk and Note rows.
+    /// Line in the section's `Diff.code`, or index into `Diff.labels` for File, Hunk and Note rows.
     pub at: u64 = 0
 }
 
@@ -44,8 +44,16 @@ pub struct Diff {
     pub paths: Vec<str>
     pub tags: Vec<str>
     pub labels: Vec<str>
-    pub code: redreel.code.Highlighted
+    /// Highlighted lines, one store per section.
+    pub code: Vec<redreel.code.Highlighted>
+    /// What each section was built from, so the next diff can take over its highlighting.
+    priv from: Vec<Section>
 }
+
+pub fn Diff.empty() -> Diff { Diff { rows: [], hunks: [], paths: [], tags: [], labels: [], code: [], from: [] } }
+
+/// The text of a code row.
+pub fn Diff.line(d: Diff, r: Row) -> str { d.code[r.section].line(r.at) }
 
 pub fn section(path: str, tag: str, old: redreel.session.Body, new: redreel.session.Body) -> Section {
     let a = old.text()
@@ -110,21 +118,18 @@ pub fn head_sections(w: redreel.workspace.Workspace, pos: u64) -> Vec<Section> {
 }
 
 /// Reviewed to current, files with reversions first.
-pub fn review_sections(w: redreel.workspace.Workspace, c: redreel.workspace.Checkpoint, pos: u64) -> (Vec<Section>, u64) {
-    let (fs, unknown) = redreel.review.review(w.heads, w.reviewed(c), w.bodies(pos))
+pub fn review_sections(w: redreel.workspace.Workspace, move fs: Vec<redreel.review.FileReview>) -> Vec<Section> {
     let out: Vec<Section> = []
-    for pass in 0..2u64 {
-        for f in fs {
-            let bad = false
-            for h in f.hunks { if h.status is .Reverted { bad = true } }
-            if bad != (pass == 0) { continue }
-            out.push(Section {
-                path: shorten(w.session.files[f.file], w.session.cwd)
-                old: f.reviewed.clone(), new: f.current.clone(), blocks: f.hunks.clone(), judged: true
-            })
-        }
+    let rest: Vec<Section> = []
+    for f in move fs {
+        let bad = false
+        for h in f.hunks { if h.status is .Reverted { bad = true } }
+        let redreel.review.FileReview { file, reviewed, current, hunks } = move f
+        let x = Section { path: shorten(w.session.files[file], w.session.cwd), old: move reviewed, new: move current, blocks: move hunks, judged: true }
+        if bad { out.push(move x) } else { rest.push(move x) }
     }
-    (move out, unknown)
+    out.append_move(move rest)
+    out
 }
 
 pub fn status_text(s: redreel.review.Status) -> str {
@@ -136,7 +141,8 @@ pub fn status_text(s: redreel.review.Status) -> str {
     }
 }
 
-priv struct Sides { old_lx: syntax.Lexer, new_lx: syntax.Lexer, old_at: u64, new_at: u64 }
+/// `lines` counts the section's code lines so far; `ready` means they are highlighted already.
+priv struct Sides { old_lx: syntax.Lexer, new_lx: syntax.Lexer, old_at: u64, new_at: u64, lines: u64, ready: bool }
 
 /// Lexes `lines` up to `to`, keeping spans only from `from`: earlier lines still feed the state.
 priv fn lex_range(mut code: redreel.code.Highlighted, mut lx: syntax.Lexer, mut at: u64, lines: Vec<str>, from: u64, to: u64) {
@@ -155,16 +161,33 @@ priv fn range_text(start: u64, n: u64) -> str {
     if n == 0 { "none" } else if n == 1 { "${start + 1}" } else { "${start + 1}-${start + n}" }
 }
 
-pub fn build(sections: Vec<Section>, all_paths: Vec<str>) -> Diff {
-    let d = Diff { rows: [], hunks: [], paths: [], tags: [], labels: [], code: redreel.code.Highlighted.new() }
+/// Same path, texts and blocks: the highlighted lines would come out the same.
+priv fn same_code(a: Section, b: Section) -> bool {
+    if a.raw.len() + b.raw.len() > 0 || a.blocks.len() != b.blocks.len() { return false }
+    for i in 0..a.blocks.len() {
+        let (x, y) = (a.blocks[i], b.blocks[i])
+        if x.r0 != y.r0 || x.r1 != y.r1 || x.c0 != y.c0 || x.c1 != y.c1 { return false }
+    }
+    a.old == b.old && a.new == b.new
+}
+
+/// Highlighting is most of the work, so files that look the same in `last` keep theirs.
+pub fn build(move sections: Vec<Section>, all_paths: Vec<str>, move last: Diff) -> Diff {
+    let d = Diff.empty()
+    let was: Map<str, u64> = Map.new()
+    for i in 0..last.from.len() { was.insert(last.from[i].path.clone(), i) }
     for s in 0..sections.len() {
         let x = sections[s]
         d.paths.push(x.path.clone())
         d.tags.push(x.tag.clone())
         d.rows.push(Row { kind: .File, section: s })
         let lang = redreel.code.language_of(x.path)
+        let old: Option<u64> = if was.lookup(x.path) is .Some(i) && same_code(last.from[i], x) { .Some(i) } else { .None }
+        d.code.push(if old is .Some(i) { std.mem.replace(mut last.code[i], redreel.code.Highlighted.new()) } else { redreel.code.Highlighted.new() })
+        // Two sections can share a path; the second must not take the emptied store.
+        if old.is_some() { let _ = was.remove(x.path) }
         if x.raw.len() > 0 { push_raw(mut d, s, x.raw, lang) }
-        let sd = Sides { old_lx: syntax.start(lang), new_lx: syntax.start(lang), old_at: 0, new_at: 0 }
+        let sd = Sides { old_lx: syntax.start(lang), new_lx: syntax.start(lang), old_at: 0, new_at: 0, lines: 0, ready: old.is_some() }
         let shown: u64 = 0
         for k in 0..x.blocks.len() {
             let b = x.blocks[k]
@@ -181,8 +204,9 @@ pub fn build(sections: Vec<Section>, all_paths: Vec<str>) -> Diff {
             d.rows.push(Row { kind: .Hunk, section: s, hunk: h, at: d.labels.len() - 1 })
             push_new(mut d, mut sd, x, s, h, b.c0 - lead, b.c0, b.r0 - lead, .Context)
             let first = d.rows.len()
-            let code_at = d.code.lines.len()
-            lex_range(mut d.code, mut sd.old_lx, mut sd.old_at, x.old, b.r0, b.r1)
+            let code_at = sd.lines
+            sd.lines += b.r1 - b.r0
+            if !sd.ready { lex_range(mut d.code[s], mut sd.old_lx, mut sd.old_at, x.old, b.r0, b.r1) }
             for i in 0..b.r1 - b.r0 { d.rows.push(Row { kind: .Removed, section: s, hunk: h, old_no: b.r0 + i + 1, at: code_at + i }) }
             push_new(mut d, mut sd, x, s, h, b.c0, b.c1, 0, .Added)
             let last = d.rows.len() - 1
@@ -191,12 +215,14 @@ pub fn build(sections: Vec<Section>, all_paths: Vec<str>) -> Diff {
             d.hunks.push(HunkRef { header, first, last, status: if x.judged { .Some(b.status) } else { .None } })
         }
     }
+    d.from = move sections
     d
 }
 
 priv fn push_new(mut d: Diff, mut sd: Sides, x: Section, s: u64, h: u64, from: u64, to: u64, old_from: u64, kind: RowKind) {
-    let code_at = d.code.lines.len()
-    lex_range(mut d.code, mut sd.new_lx, mut sd.new_at, x.new, from, to)
+    let code_at = sd.lines
+    sd.lines += to - from
+    if !sd.ready { lex_range(mut d.code[s], mut sd.new_lx, mut sd.new_at, x.new, from, to) }
     for i in 0..to - from {
         d.rows.push(Row { kind, section: s, hunk: h, old_no: if kind is .Context { old_from + i + 1 } else { 0 }, new_no: from + i + 1, at: code_at + i })
     }
@@ -216,7 +242,7 @@ priv fn push_raw(mut d: Diff, s: u64, raw: Vec<redreel.session.Hunk>, lang: str)
         for l in r.lines {
             if l.is_empty() || l.starts_with("\\") { continue }
             let kind: RowKind = if l.starts_with("-") { .Removed } else if l.starts_with("+") { .Added } else { .Context }
-            d.code.push_line(mut lx, l[1..l.len()])
+            d.code[s].push_line(mut lx, l[1..l.len()])
             if !(kind is .Context) {
                 last = d.rows.len()
                 if first.is_none() { first = .Some(last) }
@@ -225,7 +251,7 @@ priv fn push_raw(mut d: Diff, s: u64, raw: Vec<redreel.session.Hunk>, lang: str)
                 kind, section: s, hunk: h
                 old_no: if kind is .Added { 0 } else { old_no }
                 new_no: if kind is .Removed { 0 } else { new_no }
-                at: d.code.lines.len() - 1
+                at: d.code[s].lines.len() - 1
             })
             if !(kind is .Added) { old_no += 1 }
             if !(kind is .Removed) { new_no += 1 }

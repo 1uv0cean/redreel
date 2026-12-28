@@ -28,7 +28,14 @@ pub struct Change {
     priv replace_all: bool = false
 }
 
-pub struct Prompt { pub id: str, pub time: str, pub text: str, pub shell_runs: u64 }
+pub struct Prompt {
+    pub id: str
+    pub time: str
+    /// `time` on this computer's clock, "HH:MM". The log stores UTC; the workspace fills this in.
+    pub clock: str = ""
+    pub text: str
+    pub shell_runs: u64
+}
 
 pub struct Session {
     pub cwd: str
@@ -311,7 +318,23 @@ pub fn Session.body_at(s: Session, file: u64, p: u64) -> Body {
 }
 
 /// Every file as it stood once prompt `p` had finished.
-pub fn Session.bodies_at(s: Session, p: u64) -> Vec<Body> { [s.body_at(f, p) for f in 0..s.files.len()] }
+pub fn Session.bodies_at(s: Session, p: u64) -> Vec<Body> {
+    // One pass over the changes, the same choice `body_at` makes per file.
+    let found: Vec<Option<u64>> = Vec.filled<Option<u64>>(s.files.len(), .None)
+    let first: Vec<Option<u64>> = Vec.filled<Option<u64>>(s.files.len(), .None)
+    for i in 0..s.changes.len() {
+        let f = s.changes[i].file
+        if first[f].is_none() { first[f] = .Some(i) }
+        if s.changes[i].prompt <= p { found[f] = .Some(i) }
+    }
+    let out: Vec<Body> = []
+    for f in 0..s.files.len() {
+        if found[f] is .Some(i) { out.push(s.changes[i].after.clone()) }
+        else if first[f] is .Some(i) { out.push(s.changes[i].before.clone()) }
+        else { out.push(.Unknown) }
+    }
+    out
+}
 
 /// The file before the session's first change to it.
 pub fn Session.base(s: Session, file: u64) -> Body {

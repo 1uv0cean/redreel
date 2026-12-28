@@ -48,12 +48,18 @@ Other commands:
 | --- | --- |
 | `←` `→` or `H` `L` | Previous or next prompt |
 | `J` `K` | Next or previous hunk |
+| `N` | Next reverted hunk, in another prompt if there is none here |
 | `R` | Mark this point reviewed, or clear it |
 | `1` `2` `3` | This prompt, Since review, vs HEAD |
 | Click, Shift-click | Select a line or a range |
 | `C`, then `Enter` or `Esc` | Write a note, then save or cancel |
 | `Y` or `⌘C` | Copy for agent |
+| `A` | Copy every reverted hunk in this view, with your notes |
+| `U` | Undo the last checkpoint or note change; again to redo |
+| `S` | Choose another session from the same folder |
 | `⌘R` | Read the log and files again |
+
+Click a bar in the timeline to jump to that prompt. Times are on your computer's clock. A note you are writing stays open while you move around.
 
 Without a Git repository, the start of the session stands in for `HEAD`.
 
@@ -61,7 +67,7 @@ Without a Git repository, the start of the session stands in for `HEAD`.
 
 RedReel saves the checkpoint and notes of each session as you change them and restores them the next time you open that session. They are in `$XDG_STATE_HOME/redreel/`, or `~/.local/state/redreel/` when that is not set. RedReel never writes to your session logs or your repositories.
 
-Each file is named after a hash of the session log's path, so a log you move starts clean. It contains copies of the reviewed files, so new files are readable only by you. Delete a file to forget that review. If RedReel cannot read one, it warns you, keeps it with a `.bad` ending and starts clean.
+Each session has two files named after a hash of its log's path, so a log you move starts clean: `HASH.json` holds the notes and `HASH.json.checkpoint` the checkpoint. They contain copies of reviewed code, so new files are readable only by you. Delete both to forget that review. If RedReel cannot read one, it warns you, keeps it with a `.bad` ending and starts without it. Reviews saved by older versions in one file still open.
 
 **Clear notes** removes every note of the session, including notes on lines that are no longer in the diff.
 

@@ -109,7 +109,7 @@ pub fn measure(mode: Mode, frames: u64, png: str) -> str needs { ui.WindowHost }
 }
 
 /// The same scroll through the real app: one prompt that wrote a 50,000-line file.
-pub fn measure_app(frames: u64) -> str needs { ui.WindowHost, std.sys.Fs } {
+pub fn measure_app(frames: u64) -> str needs { ui.WindowHost, std.sys.Clock, std.sys.Fs } {
     let text = std.text.join(source(LINES), "\n")
     let log = "{\"type\":\"user\",\"promptId\":\"p\",\"message\":{\"content\":\"bench\"}}\n{\"type\":\"user\",\"promptId\":\"p\",\"toolUseResult\":{\"type\":\"create\",\"filePath\":\"/bench/a.ts\",\"content\":${std.json.encode(text)},\"structuredPatch\":[]}}\n"
     let t0 = std.perf.now_ns()

@@ -91,3 +91,20 @@ test "unknown contents are counted, never reported as reverted" {
     let (fs, unknown) = review([t.clone()], [redreel.session.Body.Unknown], [t.clone()])
     assert fs.len() == 0 && unknown == 1
 }
+
+test "following the timeline gives the same answer as reviewing from scratch" {
+    provide { std.sys.Host } {
+        let s = redreel.session.load(std.sys.Fs.read("fixtures/demo-session.jsonl")?)
+        let heads = [s.base(f) for f in 0..s.files.len()]
+        for mark in 0..5u64 {
+            let t = Tracker.new()
+            for p in [4u64, 0, 3, 2, 4, 1, 3] {
+                t.follow(heads, s.bodies_at(mark), s.bodies_at(p))
+                let (fs, unknown) = review(heads, s.bodies_at(mark), s.bodies_at(p))
+                assert t.reverted() == count(fs, .Reverted) && t.unknown == unknown
+                assert t.files().len() == fs.len()
+            }
+        }
+        for p in 0..6u64 { let all = s.bodies_at(p); for f in 0..all.len() { assert all[f] == s.body_at(f, p) } }
+    }
+}

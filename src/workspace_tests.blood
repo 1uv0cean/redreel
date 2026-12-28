@@ -136,3 +136,12 @@ test "prompts that arrive after a reviewed working tree count as later" {
         assert c.tree && early.settle(c).pos == n && late.settle(c).pos == n - 1
     }
 }
+
+test "log times show on the local clock" {
+    provide { std.sys.Host } {
+        let t = std.time.parse_rfc3339("2026-01-15T09:03:00.000Z")?
+        let there = std.time.at_offset(t, std.sys.Clock.zone_offset(t)?)
+        assert local_clock("2026-01-15T09:03:00.000Z") == std.time.format_civil(there, "%H:%M")
+        assert local_clock("") == "" && local_clock("yesterday") == ""
+    }
+}

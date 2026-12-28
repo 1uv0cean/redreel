@@ -31,12 +31,20 @@ pub enum Msg {
     DeleteNote { ix: u64 }
     ClearNotes
     Copy
+    CopyReverted
+    NextReverted
+    Undo
     Reload
+    ToggleSessions
+    OpenSession { ix: u64 }
 }
 
 /// Per timeline position, for the bars and the prompt list.
 @derive(Copy)
 pub struct Tick { pub added: u64 = 0, pub removed: u64 = 0, pub unrecorded: bool = false, pub reverted: u64 = 0 }
+
+/// What the last change to the review replaced. Undoing swaps, so a second undo redoes.
+pub enum Undo { Nothing, Mark { was: Option<redreel.workspace.Checkpoint> }, Notes { was: Vec<redreel.export.Note> } }
 
 pub struct State {
     pub w: redreel.workspace.Workspace
@@ -46,11 +54,15 @@ pub struct State {
     pub ticks: Vec<Tick> = []
     pub diff: redreel.diffview.Diff
     pub unknown: u64 = 0
+    /// Compares with the checkpoint. Starts over when the checkpoint or the files change.
+    priv tracker: redreel.review.Tracker
     pub notes: Vec<redreel.export.Note> = []
     /// The note being written, with its text field value.
     pub draft: Option<redreel.export.Note> = .None
     pub hunk: u64 = 0
     pub sel: Option<(u64, u64)> = .None
+    /// The row a Shift-click extends from.
+    pub anchor: u64 = 0
     pub offset: f32 = 0.0
     pub hx: f32 = 0.0
     pub side_offset: f32 = 0.0
@@ -61,12 +73,19 @@ pub struct State {
     /// Work for the host loop after an update.
     pub clipboard: Option<str> = .None
     pub reload: bool = false
-    /// The checkpoint or the notes changed and need saving.
+    /// The checkpoint or the notes changed and need saving; `marked` when the checkpoint did.
     pub dirty: bool = false
+    pub marked: bool = false
+    pub undo: Undo = .Nothing
+    /// The session picker takes the place of the prompt list. The host loop fills `logs`.
+    pub picking: bool = false
+    pub logs: Vec<redreel.workspace.LogRef> = []
+    pub logs_offset: f32 = 0.0
+    pub open: Option<str> = .None
 }
 
 pub fn State.new(move w: redreel.workspace.Workspace) -> State {
-    let s = State { w: move w, diff: redreel.diffview.build([], []) }
+    let s = State { w: move w, diff: redreel.diffview.Diff.empty(), tracker: redreel.review.Tracker.new() }
     s.ticks = ticks_of(s.w)
     let n = s.w.positions()
     if n > 0 { s.pos = n - 1 }
@@ -122,6 +141,7 @@ priv fn ticks_of(w: redreel.workspace.Workspace) -> Vec<Tick> {
 /// Counts, for each position after the checkpoint, the reviewed work gone in the files it touched.
 priv fn State.mark_reversions(mut s: State) {
     for i in 0..s.ticks.len() { s.ticks[i].reverted = 0 }
+    s.tracker = redreel.review.Tracker.new()
     let .Some(c) = s.checkpoint else { return }
     let then = s.w.reviewed(c)
     // The files on disk can change without a new prompt, so a reviewed working tree is checked too.
@@ -129,8 +149,8 @@ priv fn State.mark_reversions(mut s: State) {
     let before: u64 = 0
     for p in from..s.ticks.len() {
         if s.ticks[p].added + s.ticks[p].removed == 0 { continue }
-        let (fs, _) = redreel.review.review(s.w.heads, then, s.w.bodies(p))
-        let now = redreel.review.count(fs, .Reverted)
+        s.tracker.follow(s.w.heads, then, s.w.bodies(p))
+        let now = s.tracker.reverted()
         // Flag the prompt that caused it, not every later one that still lacks the lines.
         s.ticks[p].reverted = if now > before { now - before } else { 0 }
         before = now
@@ -155,16 +175,18 @@ priv fn State.rebuild(mut s: State) {
             .Prompt => { sections = redreel.diffview.prompt_sections(s.w, s.pos) }
             .Head => { sections = redreel.diffview.head_sections(s.w, s.pos) }
             .Review => {
-                if s.checkpoint is .Some(c) {
-                    let (ss, unknown) = redreel.diffview.review_sections(s.w, c, s.pos)
-                    sections = move ss
-                    s.unknown = unknown
+                // Before the checkpoint there is nothing to compare, and nothing may be selected or copied.
+                if s.checkpoint is .Some(c) && s.pos >= c.pos {
+                    s.tracker.follow(s.w.heads, s.w.reviewed(c), s.w.bodies(s.pos))
+                    sections = redreel.diffview.review_sections(s.w, s.tracker.files())
+                    s.unknown = s.tracker.unknown
                 }
             }
         }
     }
     let paths = [redreel.diffview.shorten(f, s.w.session.cwd) for f in s.w.session.files]
-    s.diff = redreel.diffview.build(sections, paths)
+    let last = std.mem.replace(mut s.diff, redreel.diffview.Diff.empty())
+    s.diff = redreel.diffview.build(move sections, paths, move last)
     s.hunk = 0
     s.sel = .None
     s.offset = 0.0
@@ -208,12 +230,134 @@ priv fn State.place_notes(mut s: State) {
     s.diff.rows = move rows
     for h in mut s.diff.hunks { h.header = shift[h.header]; h.first = shift[h.first]; h.last = shift[h.last] }
     if s.sel is .Some((a, b)) { s.sel = .Some((shift[a], shift[b])) }
+    if s.anchor < shift.len() { s.anchor = shift[s.anchor] }
 }
 
 priv fn State.select_hunk(mut s: State) {
     if s.hunk < s.diff.hunks.len() {
         let h = s.diff.hunks[s.hunk]
         s.sel = .Some((h.first, h.last))
+        s.anchor = h.first
+    }
+}
+
+/// Rebuilds after a note came or went, without leaving the hunk in view.
+priv fn State.rebuild_in_place(mut s: State) {
+    let (offset, hx, hunk) = (s.offset, s.hx, s.hunk)
+    s.rebuild()
+    s.offset = limit(offset, s.diff.rows.len(), ROW, s.view_h)
+    s.hx = hx
+    s.hunk = hunk
+    s.select_hunk()
+}
+
+/// The file and line being looked at: the selected hunk while it is in view, else the top row.
+priv fn State.looking_at(s: State) -> Option<(str, u64)> {
+    if s.diff.rows.len() == 0 { return .None }
+    let top = std.num.min((s.offset / ROW).to_u64(), s.diff.rows.len() - 1)
+    let r = top
+    if s.hunk < s.diff.hunks.len() {
+        let h = s.diff.hunks[s.hunk]
+        if h.last >= top && h.first.to_f32() * ROW < s.offset + s.view_h { r = h.first }
+    }
+    let section = s.diff.rows[r].section
+    // Header and note rows have no line of their own.
+    while r + 1 < s.diff.rows.len() && line_of(s.diff.rows[r]) == 0 && s.diff.rows[r + 1].section == section { r += 1 }
+    .Some((s.diff.paths[section].clone(), line_of(s.diff.rows[r])))
+}
+
+priv fn line_of(r: redreel.diffview.Row) -> u64 { if r.new_no > 0 { r.new_no } else { r.old_no } }
+
+/// Selects the hunk nearest to `line` of `path`. Stays at the top when that file is not shown.
+priv fn State.look_at(mut s: State, path: str, line: u64) {
+    let best: Option<u64> = .None
+    let least = std.u64.MAX
+    for k in 0..s.diff.hunks.len() {
+        let r = s.diff.rows[s.diff.hunks[k].first]
+        if s.diff.paths[r.section] != path { continue }
+        let at = line_of(r)
+        let far = if at > line { at - line } else { line - at }
+        if far < least { least = far; best = .Some(k) }
+    }
+    if best is .Some(k) { s.hunk = k; s.select_hunk(); s.show_hunk() }
+}
+
+/// A note with text is never thrown away by moving around; an empty one just closes.
+priv fn State.close_empty_draft(mut s: State) {
+    let empty = if s.draft is .Some(d) { d.text.trim().is_empty() } else { false }
+    if empty { s.draft = .None }
+}
+
+pub fn State.is_reverted(s: State, hunk: u64) -> bool { s.diff.hunks[hunk].status is .Some(t) && t is .Reverted }
+
+/// The next reverted hunk here, or the first one after the last; other prompts when there is none.
+priv fn State.next_reverted(mut s: State) {
+    if s.checkpoint.is_none() { s.toast = "Mark a prompt as reviewed first"; return }
+    let fresh = !(s.mode is .Review)
+    if fresh { s.mode = .Review; s.close_empty_draft(); s.rebuild() }
+    let any = false
+    for k in 0..s.diff.hunks.len() { if s.is_reverted(k) { any = true } }
+    if !any {
+        let n = s.ticks.len()
+        let to: Option<u64> = .None
+        for i in 1..n { if to.is_none() && s.ticks[(s.pos + i) % n].reverted > 0 { to = .Some((s.pos + i) % n) } }
+        let .Some(p) = to else { s.toast = "Nothing you reviewed was reverted"; return }
+        s.pos = p
+        s.close_empty_draft()
+        s.rebuild()
+        s.keep_side_visible()
+        fresh = true
+    }
+    let n = s.diff.hunks.len()
+    for i in 0..n {
+        let k = if fresh { i } else { (s.hunk + 1 + i) % n }
+        if s.is_reverted(k) { s.hunk = k; s.select_hunk(); s.show_hunk(); return }
+    }
+}
+
+priv fn overlap(a0: u64, a1: u64, b0: u64, b1: u64) -> bool { a0 > 0 && b0 > 0 && a0 <= b1 && b0 <= a1 }
+
+/// Every note, then every reverted hunk here that no note covers.
+priv fn State.copy_reverted(mut s: State) {
+    if s.checkpoint.is_none() { s.toast = "Mark a prompt as reviewed first"; return }
+    if !(s.mode is .Review) { s.mode = .Review; s.close_empty_draft(); s.rebuild() }
+    let out = s.notes.clone()
+    let added: u64 = 0
+    for k in 0..s.diff.hunks.len() {
+        if !s.is_reverted(k) { continue }
+        let .Some(n) = s.note_on(s.diff.hunks[k].first, s.diff.hunks[k].last) else { continue }
+        let covered = false
+        for m in s.notes {
+            if m.path == n.path && m.old_name == n.old_name && m.new_name == n.new_name
+                && (overlap(m.old_from, m.old_to, n.old_from, n.old_to) || overlap(m.new_from, m.new_to, n.new_from, n.new_to)) { covered = true }
+        }
+        if !covered { out.push(n.clone()); added += 1 }
+    }
+    if out.len() == 0 { s.toast = "Nothing you reviewed is reverted here"; return }
+    s.clipboard = .Some(redreel.export.format(out))
+    let notes = if s.notes.len() == 1 { "1 note" } else { "${s.notes.len()} notes" }
+    let what = if s.notes.len() == 0 { "${added} reverted" } else if added == 0 { notes } else { "${added} reverted and ${notes}" }
+    s.toast = "Copied ${what} for your agent"
+}
+
+priv fn State.undo_last(mut s: State) {
+    match std.mem.replace(mut s.undo, Undo.Nothing) {
+        .Nothing => { s.toast = "Nothing to undo" }
+        .Mark { was } => {
+            s.undo = .Mark { was: std.mem.replace(mut s.checkpoint, was.clone()) }
+            s.marked = true
+            s.dirty = true
+            s.settle_checkpoint()
+            s.mark_reversions()
+            s.rebuild()
+            s.toast = if s.checkpoint is .Some(c) { "Checkpoint back at ${c.label}" } else { "Checkpoint cleared" }
+        }
+        .Notes { was } => {
+            s.undo = .Notes { was: std.mem.replace(mut s.notes, was.clone()) }
+            s.dirty = true
+            s.rebuild_in_place()
+            s.toast = "Notes put back, ${s.notes.len()} to copy"
+        }
     }
 }
 
@@ -239,6 +383,10 @@ priv fn State.keep_side_visible(mut s: State) {
 /// The selected code as a note without text; `.None` when no code row is selected.
 pub fn State.picked(s: State) -> Option<redreel.export.Note> {
     let .Some((a, b)) = s.sel else { return .None }
+    s.note_on(a, b)
+}
+
+priv fn State.note_on(s: State, a: u64, b: u64) -> Option<redreel.export.Note> {
     if a >= s.diff.rows.len() { return .None }
     let section = s.diff.rows[a].section
     let (old_name, new_name) = s.side_names()
@@ -248,7 +396,7 @@ pub fn State.picked(s: State) -> Option<redreel.export.Note> {
         if row.section != section { break }
         if row.kind is .File | .Hunk | .Note { continue }
         let mark = if row.kind is .Removed { "-" } else if row.kind is .Added { "+" } else { " " }
-        n.lines.push("${mark}${s.diff.code.line(row.at)}")
+        n.lines.push("${mark}${s.diff.line(row)}")
         if row.kind is .Removed {
             if n.old_from == 0 { n.old_from = row.old_no }
             n.old_to = row.old_no
@@ -279,7 +427,7 @@ pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
         .Goto { pos } => {
             if pos < s.w.positions() && pos != s.pos {
                 s.pos = pos
-                s.draft = .None
+                s.close_empty_draft()
                 s.rebuild()
                 s.keep_side_visible()
             }
@@ -289,22 +437,26 @@ pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
             if !forward && s.pos > 0 { cmds.send(.Goto { pos: s.pos - 1 }) }
         }
         .SetMode { ix } => {
+            let at = s.looking_at()
+            let entering = ix == 1 && !(s.mode is .Review)
             s.mode = if ix == 0 { .Prompt } else if ix == 1 { .Review } else { .Head }
-            s.draft = .None
+            s.close_empty_draft()
             s.rebuild()
+            // Files with reversions come first in a review, and that is where it should start.
+            let reverted = false
+            if entering { for k in 0..s.diff.hunks.len() { if s.is_reverted(k) { reverted = true } } }
+            if !reverted && at is .Some((path, line)) { s.look_at(path, line) }
         }
         .ToggleReviewed => {
             if s.w.positions() > 0 {
                 let same = if s.checkpoint is .Some(c) { c.pos == s.pos } else { false }
-                if same {
-                    s.checkpoint = .None
-                    s.toast = "Checkpoint cleared"
-                } else {
-                    s.checkpoint = .Some(s.w.mark(s.pos))
-                    s.toast = "Reviewed: ${s.w.label(s.pos)}"
-                }
+                let next: Option<redreel.workspace.Checkpoint> = if same { .None } else { .Some(s.w.mark(s.pos)) }
+                let was = std.mem.replace(mut s.checkpoint, move next)
+                s.toast = if same { "Checkpoint cleared. U brings it back" } else if was is .Some(c) { "Reviewed: ${s.w.label(s.pos)}. U goes back to ${c.label}" } else { "Reviewed: ${s.w.label(s.pos)}" }
+                s.undo = .Mark { was }
                 s.dirty = true
-                s.draft = .None
+                s.marked = true
+                s.close_empty_draft()
                 s.mark_reversions()
                 s.rebuild()
             }
@@ -319,8 +471,8 @@ pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
             if row < s.diff.rows.len() && !(s.diff.rows[row].kind is .File | .Note) {
                 s.hunk = s.diff.rows[row].hunk
                 if s.diff.rows[row].kind is .Hunk { s.select_hunk() }
-                else if extend && s.sel is .Some((a, b)) { s.sel = .Some((std.num.min(a, row), std.num.max(b, row))) }
-                else { s.sel = .Some((row, row)) }
+                else if extend && s.sel.is_some() { s.sel = .Some((std.num.min(s.anchor, row), std.num.max(s.anchor, row))) }
+                else { s.sel = .Some((row, row)); s.anchor = row }
             }
         }
         .Scroll { dx, dy, h } => {
@@ -330,10 +482,13 @@ pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
         }
         .SideScroll { dy, h } => {
             s.side_h = h
-            s.side_offset = limit(s.side_offset + dy, s.w.positions(), SIDE_ROW, h)
+            if s.picking { s.logs_offset = limit(s.logs_offset + dy, s.logs.len(), SIDE_ROW, h) }
+            else { s.side_offset = limit(s.side_offset + dy, s.w.positions(), SIDE_ROW, h) }
         }
         .StartNote => {
-            s.draft = s.picked()
+            // One note at a time: go back to the open one instead of replacing it.
+            s.close_empty_draft()
+            if s.draft.is_none() { s.draft = s.picked() } else { s.toast = "Save or cancel this note first" }
             if s.draft.is_some() { cmds.focus(composer_id()) } else { s.toast = "Select a line or hunk first" }
         }
         .NoteText { text } => {
@@ -343,13 +498,10 @@ pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
             if std.mem.take(mut s.draft) is .Some(d) {
                 if d.text.trim().is_empty() { s.toast = "Empty note discarded" }
                 else {
+                    s.undo = .Notes { was: s.notes.clone() }
                     s.notes.push(d.clone())
                     s.dirty = true
-                    let (offset, hunk, sel) = (s.offset, s.hunk, s.sel)
-                    s.rebuild()
-                    s.offset = offset
-                    s.hunk = hunk
-                    if sel.is_some() { s.select_hunk() }
+                    s.rebuild_in_place()
                     s.toast = "Note saved, ${s.notes.len()} to copy"
                 }
             }
@@ -357,21 +509,19 @@ pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
         .CancelNote => { s.draft = .None }
         .DeleteNote { ix } => {
             if ix < s.notes.len() {
+                s.undo = .Notes { was: s.notes.clone() }
                 let _ = try s.notes.remove(ix)
                 s.dirty = true
-                let offset = s.offset
-                s.rebuild()
-                s.offset = offset
+                s.rebuild_in_place()
+                s.toast = "Note deleted. U brings it back"
             }
         }
         .ClearNotes => {
             if s.notes.len() > 0 {
-                s.notes = []
+                s.undo = .Notes { was: std.mem.replace(mut s.notes, []) }
                 s.dirty = true
-                let offset = s.offset
-                s.rebuild()
-                s.offset = offset
-                s.toast = "Notes cleared"
+                s.rebuild_in_place()
+                s.toast = "Notes cleared. U brings them back"
             }
         }
         .Copy => {
@@ -383,7 +533,16 @@ pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
                 s.toast = "Copied the selected code for your agent"
             } else { s.toast = "Nothing to copy here" }
         }
+        .CopyReverted => { s.copy_reverted() }
+        .NextReverted => { s.next_reverted() }
+        .Undo => { s.undo_last() }
         .Reload => { s.reload = true }
+        .ToggleSessions => { s.picking = !s.picking; s.logs_offset = 0.0 }
+        .OpenSession { ix } => {
+            s.close_empty_draft()
+            if s.draft.is_some() { s.toast = "Save or cancel your note first" }
+            else if ix < s.logs.len() { s.open = .Some(s.logs[ix].path.clone()) }
+        }
     }
     move cmds
 }
@@ -433,6 +592,10 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     v.key(.Char { ch: '3' }, none, .SetMode { ix: 2 })
     v.key(.Char { ch: 'c' }, none, .StartNote)
     v.key(.Char { ch: 'y' }, none, .Copy)
+    v.key(.Char { ch: 'n' }, none, .NextReverted)
+    v.key(.Char { ch: 'a' }, none, .CopyReverted)
+    v.key(.Char { ch: 'u' }, none, .Undo)
+    v.key(.Char { ch: 's' }, none, .ToggleSessions)
     v.key(.Char { ch: 'c' }, ui.Mods { cmd: true }, .Copy)
     v.key(.Char { ch: 'r' }, ui.Mods { cmd: true }, .Reload)
 }
@@ -442,7 +605,13 @@ priv fn header(s: State, mut v: ui.View<Msg>) {
     v.row("header", ui.Box { style: bar, gap: 12.0, align: .Center }) { mut v =>
         v.text("title", "RedReel", text_style(mut v, 15.0, ui.FACE_SEMIBOLD, TEXT))
         let cwd = s.w.session.cwd.clone()
+        // A narrow window has room for the folder name only.
+        if v.width() < 1100.0 {
+            let parts = cwd.split("/")
+            cwd = parts.pop() ?? ""
+        }
         v.text("project", if cwd.is_empty() { "No session" } else { cwd }, text_style(mut v, 13.0, ui.FACE_REGULAR, MUTED))
+        ui.kit.button(mut v, "sessions", if s.picking { "Back to prompts" } else { "Sessions" }, ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .ToggleSessions)
         v.space()
         let here = if s.checkpoint is .Some(c) { c.pos == s.pos } else { false }
         if s.checkpoint is .Some(c) { ui.kit.badge(mut v, "cp", "Reviewed: ${c.label}", .Ok, .Dark) }
@@ -462,20 +631,27 @@ priv fn timeline(s: State, mut v: ui.View<Msg>) {
     v.col("timeline", ui.Box { style: st, gap: 2.0 }) { mut v =>
         let most: u64 = 1
         for t in s.ticks { most = std.num.max(most, t.added + t.removed) }
+        let full = std.f32.log1p(most.to_f32())
         let step = if n > 1 { (w - 16.0) / (n - 1).to_f32() } else { 0.0 }
         let bw = std.num.clamp<f32>(step * 0.5, 3.0, 26.0)
         v.row("bars", ui.Box { w: .Fixed(w), h: .Fixed(46.0) }) { mut v =>
             for i in 0..n {
                 let t = s.ticks[i]
                 let size = t.added + t.removed
-                // Square root keeps small edits visible beside a large one.
-                let h = if size == 0 { 2.0 } else { 6.0 + 30.0 * (size.to_f32() / most.to_f32()).sqrt() }
+                // A log scale keeps small edits apart even beside a prompt that wrote whole files.
+                let h = if size == 0 { 2.0 } else { 4.0 + 32.0 * std.f32.log1p(size.to_f32()) / full }
                 let c = if t.reverted > 0 { RED } else if t.unrecorded { AMBER } else { BLUE }
                 let x = std.num.clamp<f32>(8.0 + step * i.to_f32() - bw / 2.0, 0.0, w - bw)
                 let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, 44.0 - h, bw, h), fill: tint(c, if i == s.pos { 1.0 } else { 0.5 }), radius: 2.0 })
                 if s.checkpoint is .Some(k) && k.pos == i {
                     let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x + bw / 2.0 - 1.0, 0.0, 2.0, 46.0), fill: rgb(GREEN) })
                 }
+            }
+        }
+        v.on_input { move e =>
+            match e.kind {
+                .Down { button, .. } => if button is .Left { .Send(.Goto { pos: bar_at(e.x, step, n) }) } else { .Pass }
+                _ => .Pass
             }
         }
         if n > 1 {
@@ -485,17 +661,47 @@ priv fn timeline(s: State, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn clock(time: str) -> str { if time.len() >= 16 && time.is_char_boundary(11) && time.is_char_boundary(16) { time[11..16].clone() } else { "" } }
+/// The timeline position whose bar is nearest to `x`.
+priv fn bar_at(x: f32, step: f32, n: u64) -> u64 {
+    if step <= 0.0 || n == 0 { return 0 }
+    std.num.min(std.f32.round(std.num.max<f32>(0.0, x - 8.0) / step).to_u64(), n - 1)
+}
 
-/// The first line, cut to what two rows can hold.
+/// The text on one line, cut to `most` columns. Korean, Japanese, Chinese and emoji take two.
 priv fn headline(text: str, most: u64) -> str {
     let one = text.replace("\n", " ")
-    if one.len() <= most { one } else { "${one[0..one.floor_char_boundary(most)].clone()}…" }
+    let used: u64 = 0
+    for i in 0..one.len() {
+        let b = one.byte(i)
+        // Only the first byte of a character counts; from 0xE1 up most characters are wide.
+        if (b & 0xC0) == 0x80 { continue }
+        used += if b >= 0xE1 && b != 0xE2 { 2 } else { 1 }
+        if used > most { return "${one[0..i].clone()}…" }
+    }
+    one
+}
+
+priv fn session_list(s: State, mut v: ui.View<Msg>) {
+    let view = std.num.max<f32>(SIDE_ROW, v.height() - 130.0)
+    if s.logs.len() == 0 { v.text("none", "No other sessions in this folder", text_style(mut v, 12.0, ui.FACE_REGULAR, MUTED)); return }
+    let at = window(s.logs_offset, s.logs.len(), SIDE_ROW, view)
+    v.list("logs", ui.Box { h: .Fill }, at) { mut v =>
+        for i in at.first..at.end {
+            let row = v.style(ui.Style { pad: ui.Insets.xy(PAD, 8.0), clip_children: true, bg: .Some(rgb(PANEL)), hover_bg: .Some(tint(BLUE, 0.08)) })
+            v.col_ix(i, ui.Box { h: .Fixed(SIDE_ROW), style: row, gap: 3.0 }) { mut v =>
+                v.on_click(.OpenSession { ix: i })
+                v.text("when", s.logs[i].when, text_style(mut v, 12.0, ui.FACE_SEMIBOLD, MUTED))
+                let title = headline(s.logs[i].title, 74)
+                v.text("title", if title.is_empty() { "No prompt text near the start of this log" } else { title }, text_style(mut v, 12.0, ui.FACE_REGULAR, TEXT))
+            }
+        }
+    }
 }
 
 priv fn sidebar(s: State, mut v: ui.View<Msg>) {
     let st = v.style(ui.Style { bg: .Some(rgb(PANEL)) })
     v.col("side", ui.Box { w: .Fixed(SIDE_W), h: .Fill, style: st }) { mut v =>
+        if s.picking { session_list(s, mut v); return }
         let n = s.w.positions()
         let view = std.num.max<f32>(SIDE_ROW, v.height() - 130.0)
         let at = window(s.side_offset, n, SIDE_ROW, view)
@@ -512,7 +718,7 @@ priv fn sidebar(s: State, mut v: ui.View<Msg>) {
                         let t = s.ticks[i]
                         let name = if s.w.is_tree(i) { "Working tree" } else { "Prompt ${i + 1}" }
                         v.text("n", name, text_style(mut v, 12.0, ui.FACE_SEMIBOLD, if on { TEXT } else { MUTED }))
-                        if !s.w.is_tree(i) { v.text("t", clock(s.w.session.prompts[i].time), text_style(mut v, 12.0, ui.FACE_REGULAR, MUTED)) }
+                        if !s.w.is_tree(i) { v.text("t", s.w.session.prompts[i].clock, text_style(mut v, 12.0, ui.FACE_REGULAR, MUTED)) }
                         v.space()
                         if t.reverted > 0 { v.text("rev", "${t.reverted} reverted", text_style(mut v, 12.0, ui.FACE_SEMIBOLD, RED)) }
                         else if t.unrecorded { v.text("rev", "unrecorded", text_style(mut v, 12.0, ui.FACE_REGULAR, AMBER)) }
@@ -538,12 +744,18 @@ priv fn toolbar(s: State, mut v: ui.View<Msg>) {
     v.row("tools", ui.Box { style: st, gap: 14.0, align: .Center }) { mut v =>
         let ix: u64 = match s.mode { .Prompt => 0, .Review => 1, .Head => 2 }
         let base = if s.w.has_git { "vs HEAD" } else { "vs start" }
-        ui.kit.segments(mut v, "mode", ["This prompt", "Since review", base], ix, 330.0, .Dark) { i => Msg.SetMode { ix: i } }
+        ui.kit.segments(mut v, "mode", ["This prompt", "Since review", base], ix, 280.0, .Dark) { i => Msg.SetMode { ix: i } }
         let (add, del) = s.diff.totals()
-        v.text("sum", "${s.diff.paths.len()} ${if s.diff.paths.len() == 1 { "file" } else { "files" }}, +${add} −${del}", text_style(mut v, 12.0, ui.FACE_REGULAR, MUTED))
+        // One file can have several sections, for example a formatter run and then an edit.
+        let files: Set<str> = Set.new()
+        for p in s.diff.paths { let _ = files.insert(p.clone()) }
+        if v.width() >= 1000.0 { v.text("sum", "${files.len()} ${if files.len() == 1 { "file" } else { "files" }}, +${add} −${del}", text_style(mut v, 12.0, ui.FACE_REGULAR, MUTED)) }
         let bad: u64 = 0
-        for h in s.diff.hunks { if h.status is .Some(st) && st is .Reverted { bad += 1 } }
-        if bad > 0 { ui.kit.badge(mut v, "bad", "${bad} reverted since review", .Danger, .Dark) }
+        for k in 0..s.diff.hunks.len() { if s.is_reverted(k) { bad += 1 } }
+        if bad > 0 {
+            ui.kit.button(mut v, "bad", if bad == 1 { "Show reverted" } else { "Next of ${bad} reverted" }, ui.kit.ButtonStyle { kind: .Danger, size: .Sm }, .Dark, .NextReverted)
+            ui.kit.button(mut v, "all", "Copy reverted", ui.kit.ButtonStyle { size: .Sm }, .Dark, .CopyReverted)
+        }
         if !s.w.head_note.is_empty() { ui.kit.badge(mut v, "head", s.w.head_note, .Warn, .Dark) }
         if s.unknown > 0 { ui.kit.badge(mut v, "unk", "${s.unknown} files not comparable", .Warn, .Dark) }
     }
@@ -651,7 +863,7 @@ priv fn diff_row(s: State, mut v: ui.View<Msg>, i: u64, adv: f32, width: f32) {
                 v.rect("gutter", ui.Box { w: .Fixed(120.0), h: .Fixed(ROW) })
                 let clip = v.style(ui.Style { clip_children: true })
                 v.row("code", ui.Box { h: .Fixed(ROW), style: clip }) { mut v =>
-                    redreel.code.paint_line(mut v, s.diff.code, r.at, 0.0 - s.hx, adv, width)
+                    redreel.code.paint_line(mut v, s.diff.code[r.section], r.at, 0.0 - s.hx, adv, width)
                 }
             }
         }
@@ -677,7 +889,9 @@ priv fn composer(d: redreel.export.Note, mut v: ui.View<Msg>) {
 priv fn footer(s: State, mut v: ui.View<Msg>) {
     let st = v.style(ui.Style { bg: .Some(rgb(PANEL)), pad: ui.Insets.xy(PAD, 6.0) })
     v.row("footer", ui.Box { style: st, align: .Center }) { mut v =>
-        let keys = if s.draft.is_some() { "Enter saves the note, Esc cancels" } else { "← → prompt   J K hunk   R reviewed   1 2 3 view   C note   Y copy for agent   ⌘R reload" }
+        let keys = if s.draft.is_some() { "Enter saves the note, Esc cancels" } else if v.width() < 1100.0 && !s.toast.is_empty() { "" }
+            else { if v.width() < 1100.0 || !s.toast.is_empty() { "← → prompt   J K hunk   N reverted   R reviewed   C note   Y copy" }
+            else { "← → prompt   J K hunk   N reverted   R reviewed   1 2 3 view   C note   Y copy   A copy reverted   U undo   S sessions" } }
         v.text("keys", keys, text_style(mut v, 12.0, ui.FACE_REGULAR, MUTED))
         v.space()
         v.text("toast", s.toast, text_style(mut v, 12.0, ui.FACE_SEMIBOLD, GREEN))

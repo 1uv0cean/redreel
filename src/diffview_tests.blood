@@ -1,8 +1,8 @@
 namespace redreel.diffview
 
-priv fn demo() -> redreel.workspace.Workspace needs { std.sys.Fs } fails { std.sys.IoError } { redreel.workspace.open("fixtures/demo-session.jsonl")? }
+priv fn demo() -> redreel.workspace.Workspace needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } { redreel.workspace.open("fixtures/demo-session.jsonl")? }
 
-priv fn view(ss: Vec<Section>) -> Diff { build(ss, []) }
+priv fn view(move ss: Vec<Section>) -> Diff { build(move ss, [], Diff.empty()) }
 
 test "rows carry matching line numbers and code on both sides" {
     let old = redreel.session.Body.Text("1\n2\n3\n4\n5\n6\n7\n8\n9\n")
@@ -10,7 +10,7 @@ test "rows carry matching line numbers and code on both sides" {
     let d = view([section("a.txt", "", old, new)])
     let seen = ""
     for r in d.rows {
-        if r.kind is .Context | .Added | .Removed { seen.push("${r.old_no}:${r.new_no}:${d.code.line(r.at)} ") }
+        if r.kind is .Context | .Added | .Removed { seen.push("${r.old_no}:${r.new_no}:${d.line(r)} ") }
     }
     assert seen == "2:2:2 3:3:3 4:4:4 5:0:5 0:5:X 0:6:Y 6:7:6 7:8:7 8:9:8 "
     assert d.hunks.len() == 1 && d.rows[d.hunks[0].first].kind == RowKind.Removed && d.rows[d.hunks[0].last].new_no == 6
@@ -34,12 +34,12 @@ test "the prompt view separates the formatter run from the recorded edit" {
 test "the review view leads with the reverted error handling" {
     provide { std.sys.Host } {
         let w = demo()?
-        let (ss, unknown) = review_sections(w, w.mark(2), 4)
-        let d = view(ss)
+        let (fs, unknown) = redreel.review.review(w.heads, w.reviewed(w.mark(2)), w.bodies(4))
+        let d = view(review_sections(w, fs))
         assert unknown == 0 && d.paths[0] == "src/api/user.ts"
         let h = d.hunks[0]
         assert h.status is .Some(st) && st is .Reverted
-        assert h.last - h.first == 2 && d.code.line(d.rows[h.first].at) == "  if (!res.ok) {"
+        assert h.last - h.first == 2 && d.line(d.rows[h.first]) == "  if (!res.ok) {"
         // And the two-point view cannot show it.
         for s in head_sections(w, 4) { assert s.path != "src/api/user.ts" }
     }
@@ -50,4 +50,31 @@ test "hunks without full contents still show, with recorded numbers" {
     let d = view([Section { path: "x.zzz", raw }])
     assert d.hunks.len() == 1 && d.rows.len() == 5
     assert d.rows[3].old_no == 6 && d.rows[4].new_no == 6 && d.hunks[0].first == 3 && d.hunks[0].last == 4
+}
+
+test "highlighting taken over from the last diff is the same as doing it again" {
+    provide { std.sys.Host } {
+        let w = demo()?
+        let last = Diff.empty()
+        let t = redreel.review.Tracker.new()
+        // Back and forth, so files appear, stay, change and disappear.
+        for p in [2u64, 3, 4, 3, 4, 2, 4] {
+            t.follow(w.heads, w.reviewed(w.mark(1)), w.bodies(p))
+            let (fresh, _) = redreel.review.review(w.heads, w.reviewed(w.mark(1)), w.bodies(p))
+            let a = view(review_sections(w, move fresh))
+            last = build(review_sections(w, t.files()), [], move last)
+            assert a.rows.len() == last.rows.len() && a.paths == last.paths && a.rows.len() > 0
+            for i in 0..a.rows.len() {
+                let (x, y) = (a.rows[i], last.rows[i])
+                assert x.kind == y.kind && x.at == y.at && x.new_no == y.new_no
+                if x.kind is .Context | .Added | .Removed {
+                    assert a.line(x) == last.line(y)
+                    assert a.code[x.section].lines[x.at].span_len == last.code[y.section].lines[y.at].span_len
+                }
+            }
+        }
+        let twice: Vec<Section> = [section("a.ts", "", .Text("a\n"), .Text("b\n")), section("a.ts", "", .Text("a\n"), .Text("b\n"))]
+        let d = build(twice.clone(), [], build(twice.clone(), [], Diff.empty()))
+        for r in d.rows { if r.kind is .Added { assert d.line(r) == "b" } }
+    }
 }
