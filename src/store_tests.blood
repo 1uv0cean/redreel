@@ -1,0 +1,102 @@
+namespace redreel.store
+
+const LOG: str = "fixtures/demo-session.jsonl"
+
+priv fn start(file: str) -> (redreel.app.State, str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let s = redreel.app.State.new(redreel.workspace.open(LOG)?)
+    let (saved, warning) = load(file)
+    if saved is .Some(x) { s.restore(x.clone()) }
+    (move s, warning)
+}
+
+priv fn act(mut s: redreel.app.State, move msg: redreel.app.Msg, file: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = redreel.app.update(mut s, move msg, ui.Cmds.new<redreel.app.Msg>())
+    if s.dirty { s.dirty = false; save(file, s.checkpoint, s.notes)? }
+}
+
+/// Prompt 3 reviewed, and a note on the error handling prompt 4 removed.
+priv fn review(file: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (s, _) = start(file)?
+    act(mut s, .Goto { pos: 2 }, file)?
+    act(mut s, .ToggleReviewed, file)?
+    act(mut s, .Goto { pos: 3 }, file)?
+    act(mut s, .SetMode { ix: 1 }, file)?
+    act(mut s, .StartNote, file)?
+    act(mut s, .NoteText { text: "Restore \"this\"\n한글" }, file)?
+    act(mut s, .SaveNote, file)?
+}
+
+test "a fresh start brings back the checkpoint, the flags and the notes" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("redreel")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let file = file_of("${t.path()}/state/redreel", LOG)?
+        review(file)?
+        let (s, warning) = start(file)?
+        assert warning == "" && s.notes.len() == 1 && s.notes[0].text == "Restore \"this\"\n한글"
+        assert s.notes[0].path == "src/api/user.ts" && s.notes[0].old_from == 11 && s.notes[0].lines.len() == 3
+        let .Some(c) = s.checkpoint else { assert false; return }
+        assert c.pos == 2 && c.label == "prompt 3"
+        let fresh = s.w.bodies(2)
+        let kept = s.w.reviewed(c)
+        for i in 0..fresh.len() { assert kept[i] == fresh[i] }
+        assert s.ticks[3].reverted == 1 && !s.dirty
+        assert std.sys.Fs.stat(file)?.mode & 0o077 == 0
+    }
+}
+
+test "clearing the checkpoint and deleting or clearing notes is remembered" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("redreel")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let file = file_of("${t.path()}/redreel", LOG)?
+        review(file)?
+        let (a, _) = start(file)?
+        act(mut a, .Goto { pos: 2 }, file)?
+        act(mut a, .ToggleReviewed, file)?
+        let (b, _) = start(file)?
+        assert b.checkpoint.is_none() && b.notes.len() == 1
+        act(mut b, .DeleteNote { ix: 0 }, file)?
+        let (c, _) = start(file)?
+        assert c.checkpoint.is_none() && c.notes.len() == 0
+        review(file)?
+        let (d, _) = start(file)?
+        act(mut d, .ClearNotes, file)?
+        let (e, _) = start(file)?
+        assert e.checkpoint.is_some() && e.notes.len() == 0
+    }
+}
+
+test "a missing file is silent and an unusable one is kept aside" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("redreel")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let file = "${t.path()}/x.json"
+        let (none, quiet) = load(file)
+        assert none.is_none() && quiet == ""
+        review(file)?
+        let good = std.sys.Fs.read_text(file)?
+        for bad in ["", "{", "[]", "{\"version\":1}", good[0..good.len() / 2].clone(), good.replace("\"version\":1", "\"version\":99")] {
+            std.sys.write_text(file, bad)?
+            let (s, warning) = start(file)?
+            assert s.checkpoint.is_none() && s.notes.len() == 0 && !warning.is_empty()
+            assert !std.sys.Fs.exists(file)? && std.sys.Fs.read_text("${file}.bad")? == bad
+        }
+        std.sys.Fs.write(file, [0xff, 0xfe])?
+        let (s, warning) = load(file)
+        assert s.is_none() && !warning.is_empty()
+        // Valid shape, impossible position: it must land on the timeline, not crash.
+        std.sys.write_text(file, good.replace("\"pos\":2", "\"pos\":18446744073709551615"))?
+        let (far, _) = start(file)?
+        assert (if far.checkpoint is .Some(c) { c.pos } else { 99 }) == 4
+    }
+}
+
+test "the state file depends on the resolved log path and the folder on XDG, then HOME" {
+    provide { std.sys.Host } {
+        assert file_of("/s", LOG)? == file_of("/s", "./fixtures/../${LOG}")?
+        assert file_of("/s", LOG)? != file_of("/s", "README.md")?
+        assert dir_of("/x", "/h") == "/x/redreel" && dir_of("", "/h") == "/h/.local/state/redreel"
+        assert dir_of("rel", "/h") == "/h/.local/state/redreel" && dir_of("", "") == ""
+    }
+}

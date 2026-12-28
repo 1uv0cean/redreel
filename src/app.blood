@@ -29,6 +29,7 @@ pub enum Msg {
     SaveNote
     CancelNote
     DeleteNote { ix: u64 }
+    ClearNotes
     Copy
     Reload
 }
@@ -60,6 +61,8 @@ pub struct State {
     /// Work for the host loop after an update.
     pub clipboard: Option<str> = .None
     pub reload: bool = false
+    /// The checkpoint or the notes changed and need saving.
+    pub dirty: bool = false
 }
 
 pub fn State.new(move w: redreel.workspace.Workspace) -> State {
@@ -79,9 +82,25 @@ pub fn State.replace(mut s: State, move w: redreel.workspace.Workspace) {
     let n = s.w.positions()
     s.ticks = ticks_of(s.w)
     if at_end || s.pos >= n { s.pos = if n > 0 { n - 1 } else { 0 } }
+    s.settle_checkpoint()
     s.mark_reversions()
     s.rebuild()
     s.toast = "Reloaded: ${s.w.session.prompts.len()} prompts"
+}
+
+priv fn State.settle_checkpoint(mut s: State) {
+    if std.mem.take(mut s.checkpoint) is .Some(c) { s.checkpoint = .Some(s.w.settle(c)) }
+}
+
+/// Puts back the review saved by an earlier run.
+pub fn State.restore(mut s: State, move saved: redreel.store.Saved) {
+    s.checkpoint = saved.checkpoint.clone()
+    s.notes = saved.notes.clone()
+    if s.checkpoint.is_none() && s.notes.len() == 0 { return }
+    s.settle_checkpoint()
+    s.mark_reversions()
+    s.rebuild()
+    s.toast = "Restored your last review"
 }
 
 priv fn ticks_of(w: redreel.workspace.Workspace) -> Vec<Tick> {
@@ -105,7 +124,8 @@ priv fn State.mark_reversions(mut s: State) {
     for i in 0..s.ticks.len() { s.ticks[i].reverted = 0 }
     let .Some(c) = s.checkpoint else { return }
     let then = s.w.reviewed(c)
-    let from = c.pos + 1
+    // The files on disk can change without a new prompt, so a reviewed working tree is checked too.
+    let from = if c.tree && s.w.is_tree(c.pos) { c.pos } else { c.pos + 1 }
     let before: u64 = 0
     for p in from..s.ticks.len() {
         if s.ticks[p].added + s.ticks[p].removed == 0 { continue }
@@ -283,6 +303,7 @@ pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
                     s.checkpoint = .Some(s.w.mark(s.pos))
                     s.toast = "Reviewed: ${s.w.label(s.pos)}"
                 }
+                s.dirty = true
                 s.draft = .None
                 s.mark_reversions()
                 s.rebuild()
@@ -323,6 +344,7 @@ pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
                 if d.text.trim().is_empty() { s.toast = "Empty note discarded" }
                 else {
                     s.notes.push(d.clone())
+                    s.dirty = true
                     let (offset, hunk, sel) = (s.offset, s.hunk, s.sel)
                     s.rebuild()
                     s.offset = offset
@@ -336,9 +358,20 @@ pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
         .DeleteNote { ix } => {
             if ix < s.notes.len() {
                 let _ = try s.notes.remove(ix)
+                s.dirty = true
                 let offset = s.offset
                 s.rebuild()
                 s.offset = offset
+            }
+        }
+        .ClearNotes => {
+            if s.notes.len() > 0 {
+                s.notes = []
+                s.dirty = true
+                let offset = s.offset
+                s.rebuild()
+                s.offset = offset
+                s.toast = "Notes cleared"
             }
         }
         .Copy => {
@@ -414,6 +447,8 @@ priv fn header(s: State, mut v: ui.View<Msg>) {
         let here = if s.checkpoint is .Some(c) { c.pos == s.pos } else { false }
         if s.checkpoint is .Some(c) { ui.kit.badge(mut v, "cp", "Reviewed: ${c.label}", .Ok, .Dark) }
         ui.kit.button(mut v, "review", if here { "Clear checkpoint" } else { "Mark reviewed" }, ui.kit.ButtonStyle {}, .Dark, .ToggleReviewed)
+        // A note whose lines are gone from the diff has no row to delete it from.
+        if s.notes.len() > 0 { ui.kit.button(mut v, "clear", "Clear notes", ui.kit.ButtonStyle {}, .Dark, .ClearNotes) }
         ui.kit.button(mut v, "copy", if s.notes.len() > 0 { "Copy for agent (${s.notes.len()})" } else { "Copy for agent" }, ui.kit.ButtonStyle { kind: .Primary }, .Dark, .Copy)
     }
 }

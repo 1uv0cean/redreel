@@ -1,4 +1,4 @@
-/// The only file system access in RedReel, and all of it is reading: the session log, HEAD through
+/// Everything RedReel reads about a project: the session log, HEAD through
 /// `pkg/git`, and the working tree. Nothing here writes, spawns a process or opens a socket.
 namespace redreel.workspace
 
@@ -18,10 +18,15 @@ pub struct Workspace {
 }
 
 /// The files as they stood when the reviewer said "this is good".
+@derive(std.Json)
 pub struct Checkpoint {
     pub label: str
     /// Timeline position it was taken at.
     pub pos: u64
+    /// It was the working tree, which moves along the timeline when new prompts arrive.
+    pub tree: bool
+    /// How many prompts there were.
+    pub prompts: u64
     priv bodies: Map<str, redreel.session.Body>
 }
 
@@ -141,7 +146,18 @@ pub fn Workspace.mark(w: Workspace, pos: u64) -> Checkpoint {
     let bodies: Map<str, redreel.session.Body> = Map.new()
     let at = w.bodies(pos)
     for i in 0..at.len() { bodies.insert(w.session.files[i].clone(), at[i].clone()) }
-    Checkpoint { label: w.label(pos), pos, bodies: move bodies }
+    Checkpoint { label: w.label(pos), pos, tree: w.is_tree(pos), prompts: w.session.prompts.len(), bodies: move bodies }
+}
+
+/// A checkpoint from an earlier read of the session, put where it belongs on this timeline.
+pub fn Workspace.settle(w: Workspace, c: Checkpoint) -> Checkpoint { Checkpoint { pos: w.place(c), ..c.clone() } }
+
+priv fn Workspace.place(w: Workspace, c: Checkpoint) -> u64 {
+    let n = w.session.prompts.len()
+    if c.tree && w.has_tree && n == c.prompts { return n }
+    // Prompts that came after a reviewed working tree must count as after the checkpoint.
+    let at = if c.tree { if c.prompts > 0 { c.prompts - 1 } else { 0 } } else { c.pos }
+    std.num.min(at, if n > 0 { n - 1 } else { 0 })
 }
 
 /// The checkpoint in this workspace's file order. A file it never saw was untouched back then, so

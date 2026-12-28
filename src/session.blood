@@ -3,7 +3,7 @@
 namespace redreel.session
 
 /// What we can prove about a file's content at one moment.
-@derive(Eq)
+@derive(Eq, std.Json)
 pub enum Body { Unknown, Missing, Text { text: str } }
 
 @derive(Copy, Eq, Show)

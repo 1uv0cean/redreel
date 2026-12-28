@@ -1,6 +1,7 @@
 /// The text `Copy for agent` puts on the clipboard. Pure: notes in, prompt out.
 namespace redreel.export
 
+@derive(std.Json)
 pub struct Note {
     pub path: str
     /// "Reverted since review" and the like, or "" outside a review.

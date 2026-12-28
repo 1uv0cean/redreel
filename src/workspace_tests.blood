@@ -119,3 +119,20 @@ test "a project reached through a symbolic link still compares with HEAD" {
         assert w.heads[cart].known() && !w.heads[cart].same(w.disks[cart])
     }
 }
+
+test "prompts that arrive after a reviewed working tree count as later" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("redreel")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = std.path.resolve(t.path())?
+        let _ = demo_repo(dir)?
+        let log = std.sys.Fs.read_text("fixtures/demo-session.jsonl")?.replace("/demo/shop", dir)
+        let lines = log.lines()
+        let early = from_session(redreel.session.parse(std.text.join(lines.slice(0, 7), "\n")))
+        let late = from_session(redreel.session.parse(log))
+        let n = early.session.prompts.len()
+        assert n > 0 && n < late.session.prompts.len()
+        let c = early.mark(n)
+        assert c.tree && early.settle(c).pos == n && late.settle(c).pos == n - 1
+    }
+}
