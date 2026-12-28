@@ -4,7 +4,7 @@
 
 A native macOS (Apple Silicon) GPU workbench written in [Blood](https://blood-lang.org/) for scrubbing through AI coding agent sessions **prompt by prompt**, spotting silent reversions since your last review checkpoint, and exporting inline review notes straight back to your agent.
 
-- **Local-only & read-only**: Reads local session logs and Git state with zero network calls and zero TLS dependency.
+- **Local-only**: Reads session logs and Git state without ever changing them, with zero network calls and zero TLS dependency.
 - **Prompt-level timeline scrubbing**: Jump across every prompt turn to see *why* and *in what order* code changed—including edits written and later undone.
 - **3-point review checkpoints (`HEAD` · `Reviewed` · `Current`)**: Catch regressions where an agent silently reverts an already-reviewed change back to `HEAD` (invisible in `git diff HEAD`).
 - **One-click `Copy for agent`**: Attach inline notes to any line/hunk and copy structured file, line, code, and restoration context back into your coding agent.
@@ -55,6 +55,14 @@ Other commands:
 
 Without a Git repository, the start of the session stands in for `HEAD`.
 
+## Saved reviews
+
+RedReel saves the checkpoint and notes of each session as you change them and restores them the next time you open that session. They are in `$XDG_STATE_HOME/redreel/`, or `~/.local/state/redreel/` when that is not set. RedReel never writes to your session logs or your repositories.
+
+Each file is named after a hash of the session log's path, so a log you move starts clean. It contains copies of the reviewed files, so new files are readable only by you. Delete a file to forget that review. If RedReel cannot read one, it warns you, keeps it with a `.bad` ending and starts clean.
+
+**Clear notes** removes every note of the session, including notes on lines that are no longer in the diff.
+
 ## Measured scroll cost
 
 One run of `--bench-scroll` on an Apple M3: 50,000 highlighted lines, 600 frames, 1200×800 pt at 2x. Every tenth frame jumps far away in the file. These are offscreen timings, **not on-screen frame rates**.
@@ -70,10 +78,14 @@ RedReel uses the cached form. Highlighting 50,000 lines up front took 36 ms. GPU
 
 ## Known limits
 
-- The checkpoint and notes live in memory. They survive `⌘R` but not quitting.
+- If two windows show the same session, the last one to save wins.
 - Logs do not record what shell commands did to files. RedReel infers those changes from gaps between recorded edits and marks them **unrecorded**.
 - When a log does not prove a file's full contents, only its recorded hunks are shown, and the file is counted as not comparable.
 - Moves are detected only for whole blocks. Notebook edits are not read.
 - Wide characters such as Korean or Japanese can drift from the column grid in code rows.
 - Code rows are painted directly, so screen readers cannot read them yet.
 - Some Git storage formats, such as reftable, are not supported. RedReel says so and falls back to the session start.
+
+## License
+
+[MIT](./LICENSE)
