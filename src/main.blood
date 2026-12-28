@@ -40,23 +40,26 @@ pub fn main() -> u8 {
             return 1
         }
         let src = redreel.workspace.Source.open(log) catch { e => { say("redreel: cannot read ${log}: $e"); return 1 } }
-        let w = src.workspace()
+        let w = src.workspace(.None)
         if first == "--summary" { return print(summary(w.session)) }
         let state = redreel.app.State.new(move w)
         if first == "--shot" { return shot(move state, log, args[1], if args.len() > 3 { args[3] } else { "" }) }
         let dir = redreel.store.dir_of(std.sys.Env.var("XDG_STATE_HOME") ?? "", std.sys.Env.var("HOME") ?? "")
-        let file = restore(mut state, dir, log)
+        let file = restore(mut state, src, dir, log)
         if state.toast.is_empty() { state.toast = note }
         window(move state, move src, dir, file)
     }
 }
 
 /// Puts back the saved review of `log` and returns its state file, "" when there can be none.
-priv fn restore(mut s: redreel.app.State, dir: str, log: str) -> str needs { std.sys.Fs, std.sys.Stdio } {
+priv fn restore(mut s: redreel.app.State, src: redreel.workspace.Source, dir: str, log: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let file = if dir.is_empty() { "" } else { redreel.store.file_of(dir, log) catch { std.sys.IoError { .. } => "" } }
     if file.is_empty() { say("redreel: no state folder, so the checkpoint and notes will not be saved"); return "" }
     let (saved, warning) = redreel.store.load(file)
-    if saved is .Some(x) { s.restore(x.clone()) }
+    if saved is .Some(x) {
+        s.restore(x.clone())
+        if !s.w.covers(s.checkpoint) { s.replace(src.workspace(s.checkpoint)) }
+    }
     if !warning.is_empty() { say("redreel: ${warning}"); s.toast = warning }
     file
 }
@@ -113,7 +116,7 @@ priv fn handle(host: u64, dir: str, mut src: redreel.workspace.Source, mut file:
     if poll {
         let t = std.perf.now_ns()
         // A log that cannot be read right now may be back at the next look.
-        if src.refresh() catch { std.sys.IoError { .. } => false } { s.replace(src.workspace()) }
+        if src.refresh() catch { std.sys.IoError { .. } => false } { s.replace(src.workspace(s.checkpoint)) }
         // At most a tenth of the time goes to this, however large the session.
         s.poll_ms = std.num.max((std.perf.now_ns() - t) / 1_000_000 * 10, 1000).to_i64()
         return move out
@@ -135,11 +138,11 @@ priv fn handle(host: u64, dir: str, mut src: redreel.workspace.Source, mut file:
         else {
             match move try redreel.workspace.Source.open(next) {
                 .Ok(other) => {
-                    let fresh = redreel.app.State.new(other.workspace())
+                    let fresh = redreel.app.State.new(other.workspace(.None))
                     fresh.view_h = s.view_h
                     fresh.side_h = s.side_h
                     src = move other
-                    file = restore(mut fresh, dir, next)
+                    file = restore(mut fresh, src, dir, next)
                     s = move fresh
                 }
                 .Err(_) => { s.toast = "Could not read that session file" }
@@ -149,7 +152,7 @@ priv fn handle(host: u64, dir: str, mut src: redreel.workspace.Source, mut file:
     if s.reload {
         s.reload = false
         match move try src.refresh() {
-            .Ok(_) => { s.replace(src.workspace()); s.toast = "Reloaded: ${s.w.session.prompts.len()} prompts" }
+            .Ok(_) => { s.replace(src.workspace(s.checkpoint)); s.toast = "Reloaded: ${s.w.session.prompts.len()} prompts" }
             .Err(_) => { s.toast = "Could not read the session file again" }
         }
     }

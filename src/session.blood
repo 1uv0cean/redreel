@@ -256,7 +256,7 @@ priv fn codex_record(mut s: Session, kind: str, time: str, p: std.json.Cursor) f
     let .Some(i) = p.opt_field("item")? else { return }
     let item = i.str_or("type", "")?
     if item == "CommandExecution" { codex_shell(mut s) }
-    else if item == "FileChange" { if i.str_or("status", "")? != "failed" { codex_changes(mut s, time, i)? } }
+    else if item == "FileChange" { if i.str_or("status", "completed")? == "completed" { codex_changes(mut s, time, i)? } }
     else if item == "UserMessage" {
         let text = ""
         let .Some(parts) = i.opt_field("content")? else { return }

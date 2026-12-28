@@ -35,6 +35,14 @@ pub struct Checkpoint {
     priv bodies: Map<str, redreel.session.Body>
 }
 
+/// The files whose reviewed content is known.
+priv fn Checkpoint.files(c: Checkpoint) -> Vec<str> {
+    let out: Vec<str> = []
+    c.bodies.for_each { p, b => if b.known() { out.push(p.clone()) } }
+    out.sort()
+    out
+}
+
 pub fn read_disk(path: str) -> redreel.session.Body needs { std.sys.Fs } {
     try {
         if !std.sys.Fs.exists(path)? { return .Missing }
@@ -100,6 +108,16 @@ priv fn read_head(mut h: Head, tree_id: Option<git.Oid>, path: str) -> redreel.s
     }
 }
 
+/// Whether `folder` was committed when the session began or is at HEAD.
+priv fn has_folder(mut h: Head, folder: str) -> bool needs { std.sys.Fs } {
+    if !folder.starts_with("${h.root}/") { return false }
+    let rel = folder[h.root.len() + 1..folder.len()].clone()
+    for t in [h.tree, h.first] {
+        if t is .Some(id) { if try { let _ = h.store.read_tree_path(id, rel)?; true } catch { _ => false } { return true } }
+    }
+    false
+}
+
 /// Files that differ from HEAD on disk although no recorded edit ever touched them.
 priv fn untouched_changes(h: Head, known: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
     let out: Vec<str> = []
@@ -117,7 +135,7 @@ pub fn local_clock(time: str) -> str needs { std.sys.Clock } {
 }
 
 pub fn open(log: str) -> Workspace needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    Source.open(log)?.workspace()
+    Source.open(log)?.workspace(.None)
 }
 
 /// A log and how much of it has been read, so a growing session costs only its new lines.
@@ -143,10 +161,11 @@ pub fn Source.refresh(mut s: Source) -> bool needs { std.sys.Fs } fails { std.sy
     s.read_agents() || main
 }
 
-pub fn Source.workspace(s: Source) -> Workspace needs { std.sys.Fs, std.sys.Clock } {
+/// `reviewed` is the checkpoint, whose files are compared even when nothing else points at them.
+pub fn Source.workspace(s: Source, reviewed: Option<Checkpoint>) -> Workspace needs { std.sys.Fs, std.sys.Clock } {
     let all = s.main.clone()
     all.join(s.agents)
-    from_session(move all)
+    with_reviewed(move all, reviewed)
 }
 
 priv fn Source.read_main(mut s: Source) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -218,7 +237,9 @@ pub fn subagent_logs(log: str) -> Vec<str> needs { std.sys.Fs } {
     out
 }
 
-pub fn from_session(move s: redreel.session.Session) -> Workspace needs { std.sys.Fs, std.sys.Clock } {
+pub fn from_session(move s: redreel.session.Session) -> Workspace needs { std.sys.Fs, std.sys.Clock } { with_reviewed(move s, .None) }
+
+priv fn with_reviewed(move s: redreel.session.Session, reviewed: Option<Checkpoint>) -> Workspace needs { std.sys.Fs, std.sys.Clock } {
     for i in 0..s.prompts.len() { s.prompts[i].clock = local_clock(s.prompts[i].time) }
     let logged = s.files.len()
     let here = !s.cwd.is_empty() && (std.sys.Fs.exists(s.cwd) ?? false)
@@ -230,6 +251,8 @@ pub fn from_session(move s: redreel.session.Session) -> Workspace needs { std.sy
         let more = untouched_changes(repos[k], s.files) catch { _ => { head_note = "Git status unreadable, only recorded files shown"; [] } }
         for p in more { s.add_file(p) }
     }
+    // Put back to HEAD, a file no edit was recorded for is clean again and Git no longer lists it.
+    if reviewed is .Some(c) { for p in c.files() { s.add_file(p) } }
     // An agent also edits other repositories and worktrees, so each file is looked up in its own.
     let by_folder: Map<str, Option<u64>> = Map.new()
     let heads: Vec<redreel.session.Body> = []
@@ -256,6 +279,11 @@ pub fn from_session(move s: redreel.session.Session) -> Workspace needs { std.sy
         // With the project folder gone, its files were not deleted one by one: nothing is known.
         let gone = !here && (s.cwd.is_empty() || p.starts_with("${s.cwd}/"))
         let disk: redreel.session.Body = if gone { .Unknown } else { read_disk(p) }
+        // The same for a folder that is gone and that Git never had: most likely a removed worktree.
+        if disk is .Missing && !(std.sys.Fs.exists(folder) ?? true) {
+            let had = if at is .Some(k) { has_folder(mut repos[k], folder) } else { false }
+            if !had { gone = true; disk = .Unknown }
+        }
         if !gone && !(disk is .Missing) { found = true }
         disks.push(move disk)
     }
@@ -326,6 +354,15 @@ pub fn Workspace.reviewed(w: Workspace, c: Checkpoint) -> Vec<redreel.session.Bo
     [c.bodies.lookup(w.session.files[i]) ?? w.session.base(i) for i in 0..w.session.files.len()]
 }
 
+/// Whether every file of the checkpoint is in this workspace.
+pub fn Workspace.covers(w: Workspace, c: Option<Checkpoint>) -> bool {
+    let .Some(k) = c else { return true }
+    let have: Set<str> = Set.new()
+    for f in w.session.files { let _ = have.insert(f.clone()) }
+    for p in k.files() { if !have.contains(p) { return false } }
+    true
+}
+
 /// Where the two tools keep their logs.
 pub struct Homes { pub claude: str, pub codex: str }
 
@@ -334,13 +371,16 @@ pub fn Homes.find() -> Homes needs { std.sys.Env } {
     Homes { claude: std.sys.Env.var("CLAUDE_CONFIG_DIR") ?? "${home}/.claude", codex: std.sys.Env.var("CODEX_HOME") ?? "${home}/.codex" }
 }
 
-/// The folder Claude Code keeps the logs of project `dir` in.
+/// The folder Claude Code keeps the logs of project `dir` in: "-" for every UTF-16 unit that is
+/// not a plain letter or digit.
 priv fn claude_folder(h: Homes, dir: str) -> str {
     let key = std.bytes.Bytes.new()
     for i in 0..dir.len() {
         let c = dir.byte(i)
         let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if (c & 0xC0) == 0x80 { continue }
         key.push_byte(if plain { c } else { '-' })
+        if c >= 0xF0 { key.push_byte('-') }
     }
     "${h.claude}/projects/${key.to_str() ?? ""}"
 }

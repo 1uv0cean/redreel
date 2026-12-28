@@ -212,3 +212,42 @@ test "files in another repository are compared with that repository" {
         assert !gone.has_tree && gone.disks[0] is .Unknown
     }
 }
+
+priv fn edit_of(dir: str, path: str) -> str {
+    "{\"type\":\"user\",\"cwd\":\"${dir}\",\"promptId\":\"p\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"toolUseResult\":{\"filePath\":\"${dir}/${path}\",\"originalFile\":\"a\\n\",\"oldString\":\"a\",\"newString\":\"b\",\"structuredPatch\":[{\"oldStart\":1,\"oldLines\":1,\"newStart\":1,\"newLines\":1,\"lines\":[\"-a\",\"+b\"]}]}}\n"
+}
+
+test "a removed worktree is unknown, but a removed committed folder is deleted" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("redreel")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = std.path.resolve(t.path())?
+        sh(dir, "git init -q && mkdir -p old .wt/x && echo a > old/a.txt && git add old && GIT_COMMITTER_DATE=2025-01-01T00:00:00Z ${GIT} commit -qm base && rm -r old .wt")?
+        let w = from_session(redreel.session.parse("${edit_of(dir, ".wt/x/f.txt")}${edit_of(dir, "old/a.txt")}"))
+        assert w.disks[0] == redreel.session.Body.Unknown && w.disks[1] == redreel.session.Body.Missing
+    }
+}
+
+test "a reviewed file put back to HEAD outside the session is still compared" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("redreel")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = std.path.resolve(t.path())?
+        sh(dir, "git init -q && echo a > c.txt && git add -A && GIT_COMMITTER_DATE=2025-01-01T00:00:00Z ${GIT} commit -qm base && echo b > c.txt")?
+        std.sys.write_text("${dir}/s.jsonl", "{\"type\":\"user\",\"cwd\":\"${dir}\",\"promptId\":\"p\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"message\":{\"content\":\"hi\"}}\n")?
+        let src = Source.open("${dir}/s.jsonl")?
+        let before = src.workspace(.None)
+        let c = before.mark(1)
+        let kept: Option<Checkpoint> = .Some(c.clone())
+        assert c.tree && before.covers(kept)
+        sh(dir, "git checkout -q c.txt")?
+        assert !src.workspace(.None).covers(kept)
+        let w = src.workspace(kept)
+        let (fs, _) = redreel.review.review(w.starts, w.reviewed(c), w.bodies(1))
+        assert redreel.review.count(fs, .Reverted) == 1
+    }
+}
+
+test "Claude Code's folder has one dash per character" {
+    assert claude_folder(Homes { claude: "/c", codex: "" }, "/a/한글.x") == "/c/projects/-a----x"
+}
