@@ -1,0 +1,116 @@
+namespace redreel.session
+
+priv fn demo() -> Session needs { std.sys.Fs } fails { std.sys.IoError } {
+    load(std.sys.Fs.read("fixtures/demo-session.jsonl")?)
+}
+
+priv fn hunk(old_start: u64, old_lines: u64, new_start: u64, new_lines: u64, lines: Vec<str>) -> Hunk {
+    Hunk { old_start, old_lines, new_start, new_lines, lines: lines.clone() }
+}
+
+/// One edit record; `original` and `patch` are raw JSON.
+priv fn edit_record(prompt: str, original: str, patch: str, old: str, new: str) -> str {
+    "{\"type\":\"user\",\"promptId\":\"$prompt\",\"timestamp\":\"t\",\"cwd\":\"/w\",\"toolUseResult\":{\"filePath\":\"/w/a.txt\",\"oldString\":${std.json.encode(old)},\"newString\":${std.json.encode(new)},\"originalFile\":$original,\"structuredPatch\":$patch,\"replaceAll\":false}}\n"
+}
+
+const A_TO_B: str = "[{\"oldStart\":1,\"oldLines\":2,\"newStart\":1,\"newLines\":2,\"lines\":[\" x\",\"-a\",\"+b\"]}]"
+const B_TO_C: str = "[{\"oldStart\":1,\"oldLines\":2,\"newStart\":1,\"newLines\":2,\"lines\":[\" x\",\"-b\",\"+c\"]}]"
+
+test "the demo session becomes five prompts with their files" {
+    provide { std.sys.Host } {
+        let s = demo()?
+        assert s.cwd == "/demo/shop" && s.skipped == 0
+        assert s.prompts.len() == 5
+        assert s.prompts[1].text.starts_with("The profile page crashes")
+        assert s.prompts[2].shell_runs == 1
+        assert s.files.len() == 4
+        for c in s.changes { assert c.before.known() && c.after.known() }
+    }
+}
+
+test "error handling appears in prompt 2 and is silently gone in prompt 4" {
+    provide { std.sys.Host } {
+        let s = demo()?
+        let user = s.files.find_index({ f => f.ends_with("user.ts") }) ?? 99
+        assert !s.body_at(user, 0).text().contains("res.ok")
+        assert s.body_at(user, 1).text().contains("if (!res.ok) {")
+        assert s.body_at(user, 2) == s.body_at(user, 1)
+        assert s.body_at(user, 3) == s.base(user)
+    }
+}
+
+test "a formatter run between two edits is an unrecorded change" {
+    provide { std.sys.Host } {
+        let s = demo()?
+        let n: u64 = 0
+        for c in s.changes {
+            if c.kind is .Unrecorded {
+                n += 1
+                assert c.prompt == 2 && s.files[c.file].ends_with("cart.ts")
+                assert !c.before.text().contains("    currency,\n") && c.after.text().contains("    currency,\n")
+            }
+        }
+        assert n == 1
+    }
+}
+
+test "an edit logged without its original is replayed on the state before it" {
+    let log = edit_record("p1", "\"x\\na\\n\"", A_TO_B, "a", "b")
+    log.push(edit_record("p2", "null", B_TO_C, "b", "c"))
+    let s = load(log)
+    assert s.changes.len() == 2
+    assert s.changes[1].before == Body.Text("x\nb\n") && s.changes[1].after == Body.Text("x\nc\n")
+}
+
+test "an unknown base is recovered from HEAD or the disk only when the patch fits exactly" {
+    let log = edit_record("p1", "null", A_TO_B, "a", "b")
+    assert load(log).changes[0].before is .Unknown
+    let from_head = parse(log)
+    from_head.resolve([Body.Text("x\na\n")], [Body.Unknown])
+    assert from_head.changes[0].after == Body.Text("x\nb\n")
+    let from_disk = parse(log)
+    from_disk.resolve([Body.Unknown], [Body.Text("x\nb\ntail\n")])
+    assert from_disk.changes[0].before == Body.Text("x\na\ntail\n")
+    let neither = parse(log)
+    neither.resolve([Body.Text("other\n")], [Body.Text("other\n")])
+    assert neither.changes[0].before is .Unknown && neither.changes[0].hunks.len() == 1
+}
+
+test "a patch that no longer fits the known state marks a gap instead of guessing" {
+    let log = edit_record("p1", "\"x\\na\\n\"", A_TO_B, "a", "b")
+    log.push(edit_record("p2", "null", "[{\"oldStart\":1,\"oldLines\":1,\"newStart\":1,\"newLines\":1,\"lines\":[\"-zzz\",\"+c\"]}]", "zzz", "c"))
+    let s = load(log)
+    assert s.changes.len() == 3
+    assert s.changes[1].kind is .Unrecorded && s.changes[1].after is .Unknown
+}
+
+test "a CRLF file on disk is not reported as changed" {
+    assert Body.Text("a\r\nb\r\n").same(Body.Text("a\nb\n"))
+    assert !Body.Missing.same(Body.Text(""))
+    assert !Body.Unknown.same(Body.Unknown)
+}
+
+test "broken, foreign and half-written lines are skipped and counted" {
+    let log = "\n{\"type\":\"assistant\"}\n[1,2]\nnot json\n{\"type\":\"user\",\"promptId\":\"p\",\"message\":{\"content\":\"hello\"}}\n{\"type\":\"us"
+    let s = load(log)
+    assert s.prompts.len() == 1 && s.prompts[0].text == "hello"
+    assert s.skipped >= 2 && s.changes.len() == 0
+}
+
+test "tool plumbing never becomes prompt text and slash commands read as typed" {
+    let log = "{\"type\":\"user\",\"promptId\":\"p\",\"isMeta\":true,\"message\":{\"content\":\"hidden\"}}\n{\"type\":\"user\",\"promptId\":\"p\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"<command-name>/fix</command-name><command-args>all</command-args>\"}]}}\n"
+    assert load(log).prompts[0].text == "/fix all"
+}
+
+test "hunks apply forwards and backwards, including empty files" {
+    let h: Vec<Hunk> = [hunk(1, 2, 1, 3, ["-a", " b", "+c", "+d"])]
+    assert apply_hunks("a\nb\n", h, false) is .Some(t) && t == "b\nc\nd\n"
+    assert apply_hunks("b\nc\nd\n", h, true) is .Some(u) && u == "a\nb\n"
+    assert apply_hunks("nope\n", h, false) is .None
+    assert apply_hunks("", [hunk(1, 0, 1, 1, ["+a"])], false) is .Some(e) && e == "a\n"
+}
+
+test "tabs lost from the logged patch come back from the recorded strings" {
+    let log = edit_record("p1", "\"f\\n\"", "[{\"oldStart\":1,\"oldLines\":1,\"newStart\":1,\"newLines\":2,\"lines\":[\" f\",\"+    g\"]}]", "f\n", "f\n\tg\n")
+    assert load(log).changes[0].after == Body.Text("f\n\tg\n")
+}

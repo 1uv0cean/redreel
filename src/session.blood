@@ -1,0 +1,314 @@
+/// Read-only Claude Code session log parser: JSONL records in, prompt-indexed file history out.
+/// Pure: it takes bytes and never touches the file system.
+namespace redreel.session
+
+/// What we can prove about a file's content at one moment.
+@derive(Eq)
+pub enum Body { Unknown, Missing, Text { text: str } }
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Create, Write, Edit, Unrecorded }
+
+/// One `structuredPatch` hunk; `lines` keep their ' ', '-', '+' or '\' prefix.
+pub struct Hunk { pub old_start: u64, pub old_lines: u64, pub new_start: u64, pub new_lines: u64, pub lines: Vec<str> }
+
+pub struct Change {
+    pub prompt: u64
+    pub file: u64
+    pub kind: Kind
+    pub time: str
+    pub before: Body
+    pub after: Body
+    /// Kept because newer logs often omit `originalFile`: the hunks may be all there is.
+    pub hunks: Vec<Hunk>
+    /// The last complete `Read` of the file before this change, a candidate for `before`.
+    priv seen: Body = .Unknown
+    priv old_string: str = ""
+    priv new_string: str = ""
+    priv replace_all: bool = false
+}
+
+pub struct Prompt { pub id: str, pub time: str, pub text: str, pub shell_runs: u64 }
+
+pub struct Session {
+    pub cwd: str
+    pub prompts: Vec<Prompt>
+    pub files: Vec<str>
+    pub changes: Vec<Change>
+    /// Lines that were not valid JSON (for example a record still being written).
+    pub skipped: u64
+    priv seen: Map<str, str>
+    priv file_ix: Map<str, u64>
+    priv prompt_ix: Map<str, u64>
+}
+
+pub fn Body.text(b: Body) -> str { match b { .Text(t) => t.clone(), _ => "" } }
+
+pub fn Body.known(b: Body) -> bool { !(b is .Unknown) }
+
+/// Equal content; CR is ignored because the log normalizes line endings and the disk may not.
+pub fn Body.same(a: Body, b: Body) -> bool {
+    match a {
+        .Unknown => false
+        .Missing => b is .Missing
+        .Text(x) => match b {
+            .Text(y) => x == y || x.replace("\r", "") == y.replace("\r", "")
+            _ => false
+        }
+    }
+}
+
+pub fn parse(bytes: [u8]) -> Session {
+    let s = Session { cwd: "", prompts: [], files: [], changes: [], skipped: 0, seen: [], file_ix: [], prompt_ix: [] }
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = at
+        while end < bytes.len() && bytes[end] != '\n' { end += 1 }
+        if end > at {
+            try { record(mut s, bytes[at..end])? } catch { std.json.Bad { .. } => { s.skipped += 1 } }
+        }
+        at = end + 1
+    }
+    s
+}
+
+priv fn record(mut s: Session, line: [u8]) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(line)
+    if c.str_or("type", "")? != "user" { return }
+    if s.cwd.is_empty() { s.cwd = c.str_or("cwd", "")? }
+    let id = c.str_or("promptId", "")?
+    let time = c.str_or("timestamp", "")?
+    if id.is_empty() { return }
+    let result = c.opt_field("toolUseResult")?
+    let hidden = c.bool_or("isMeta", false)? || c.bool_or("isCompactSummary", false)? || c.bool_or("isVisibleInTranscriptOnly", false)?
+    let text = if hidden || result.is_some() { "" } else { prompt_text(c)? }
+    let p = prompt_index(mut s, id, time)
+    if s.prompts[p].text.is_empty() && !text.is_empty() { s.prompts[p].text = text }
+    let .Some(r) = result else { return }
+    if !(r.kind()? is .Object) { return }
+    if r.opt_field("stdout")?.is_some() { s.prompts[p].shell_runs += 1 }
+    if r.opt_field("file")? is .Some(f) { return remember_read(mut s, f)? }
+    let path = r.str_or("filePath", "")?
+    if path.is_empty() || r.opt_field("structuredPatch")?.is_none() { return }
+    let original: Body = match r.opt_str("originalFile")? { .Some(t) => .Text(move t), .None => .Unknown }
+    let kind_name = r.str_or("type", "edit")?
+    let hunks = read_hunks(r.field("structuredPatch")?)?
+    let change = Change {
+        prompt: p
+        file: file_index(mut s, path)
+        kind: if kind_name == "create" { .Create } else if kind_name == "update" { .Write } else { .Edit }
+        time
+        before: move original
+        after: .Unknown
+        hunks: move hunks
+        old_string: r.str_or("oldString", "")?
+        new_string: r.str_or("newString", "")?
+        replace_all: r.bool_or("replaceAll", false)?
+    }
+    if kind_name == "create" { change.before = .Missing }
+    if r.opt_str("content")? is .Some(t) { change.after = .Text(t) }
+    if s.seen.lookup(path) is .Some(t) { change.seen = .Text(t) }
+    let _ = s.seen.remove(path)
+    s.changes.push(move change)
+}
+
+/// Text a person typed, or "" for tool plumbing.
+priv fn prompt_text(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    let .Some(m) = c.opt_field("message")? else { return "" }
+    let .Some(content) = m.opt_field("content")? else { return "" }
+    let raw = ""
+    if content.kind()? is .Str { raw = content.as_str()? } else if content.kind()? is .Array {
+        while content.next_elem()? is .Some(e) {
+            let t = e.str_or("type", "")?
+            if t == "tool_result" { return "" }
+            if t == "text" {
+                if !raw.is_empty() { raw.push("\n") }
+                raw.push(e.str_or("text", "")?)
+            }
+        }
+    }
+    let name = between(raw, "<command-name>", "</command-name>")
+    if !name.is_empty() { return "${name} ${between(raw, "<command-args>", "</command-args>")}".trim() }
+    if raw.starts_with("<local-command") { return "" }
+    raw.trim()
+}
+
+priv fn between(s: str, open: str, close: str) -> str {
+    let a = (s.find(open) catch { NotFound => return "" }) + open.len()
+    let b = s.find_from(close, a) catch { NotFound => return "" }
+    s[a..b]
+}
+
+priv fn read_hunks(c: std.json.Cursor) -> Vec<Hunk> fails { std.json.Bad } {
+    let out: Vec<Hunk> = []
+    let c = c.clone()
+    while c.next_elem()? is .Some(h) {
+        let lines: Vec<str> = []
+        let ls = h.field("lines")?
+        while ls.next_elem()? is .Some(l) { lines.push(l.as_str()?) }
+        out.push(Hunk {
+            old_start: h.u64_or("oldStart", 0)?
+            old_lines: h.u64_or("oldLines", 0)?
+            new_start: h.u64_or("newStart", 0)?
+            new_lines: h.u64_or("newLines", 0)?
+            lines: move lines
+        })
+    }
+    out
+}
+
+priv fn remember_read(mut s: Session, f: std.json.Cursor) fails { std.json.Bad } {
+    let path = f.str_or("filePath", "")?
+    let whole = f.u64_or("startLine", 0)? == 1 && f.u64_or("numLines", 0)? == f.u64_or("totalLines", 1)?
+    if path.is_empty() || !whole { return }
+    if f.opt_str("content")? is .Some(t) { s.seen.insert(path, t) }
+}
+
+priv fn prompt_index(mut s: Session, id: str, time: str) -> u64 {
+    if s.prompt_ix.lookup(id) is .Some(i) { return i }
+    let i = s.prompts.len()
+    s.prompt_ix.insert(id.clone(), i)
+    s.prompts.push(Prompt { id: id.clone(), time: time.clone(), text: "", shell_runs: 0 })
+    i
+}
+
+priv fn file_index(mut s: Session, path: str) -> u64 {
+    if s.file_ix.lookup(path) is .Some(i) { return i }
+    let i = s.files.len()
+    s.file_ix.insert(path.clone(), i)
+    s.files.push(path.clone())
+    i
+}
+
+/// Applies hunks with exact context through `diff.apply_unified`; `.None` when they do not fit.
+pub fn apply_hunks(text: str, hunks: Vec<Hunk>, reverse: bool) -> Option<str> {
+    if hunks.len() == 0 { return .Some(text.clone()) }
+    let p = std.bytes.Bytes.new()
+    p.push_str("--- a\n+++ b\n")
+    for h in hunks {
+        let (a, an, b, bn) = if reverse { (h.new_start, h.new_lines, h.old_start, h.old_lines) } else { (h.old_start, h.old_lines, h.new_start, h.new_lines) }
+        // The log keeps 1-based starts for empty ranges; unified diffs write those one lower.
+        let a0 = if an == 0 && a > 0 { a - 1 } else { a }
+        let b0 = if bn == 0 && b > 0 { b - 1 } else { b }
+        p.push_str("@@ -${a0},${an} +${b0},${bn} @@\n")
+        for l in h.lines {
+            if reverse && l.starts_with("+") { p.push_str("-${l[1..l.len()]}") }
+            else if reverse && l.starts_with("-") { p.push_str("+${l[1..l.len()]}") }
+            else { p.push_str(l) }
+            p.push_byte('\n')
+        }
+    }
+    try {
+        let out = diff.apply_unified(text, p)?
+        .Some(out.to_str()?)
+    } catch {
+        diff.PatchError.NotAPatch | diff.PatchError.BadHunk { .. } | diff.PatchError.Mismatch { .. } | diff.PatchError.MultiFile { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+/// The recorded string replacement, for logs whose patch does not fit (tabs shown as spaces).
+priv fn replay_strings(text: str, c: Change) -> Option<str> {
+    let old = c.old_string.clone()
+    if old.is_empty() { return if text.is_empty() && !c.new_string.is_empty() { .Some(c.new_string.clone()) } else { .None } }
+    if c.new_string.is_empty() && !old.ends_with("\n") && text.contains("${old}\n") { old.push("\n") }
+    let at = text.find(old) catch { NotFound => return .None }
+    if c.replace_all { return .Some(text.replace(old, c.new_string)) }
+    .Some("${text[0..at]}${c.new_string}${text[at + old.len()..text.len()]}")
+}
+
+/// Forward replay. The patch wins over the strings: where the two disagreed in real logs, the
+/// next recorded state always matched the patch.
+priv fn replay(text: str, c: Change) -> Option<str> {
+    let lost_tabs = c.new_string.contains("\t")
+    for h in c.hunks { for l in h.lines { if l.contains("\t") { lost_tabs = false } } }
+    if !lost_tabs && c.hunks.len() > 0 && apply_hunks(text, c.hunks, false) is .Some(t) { return .Some(t) }
+    replay_strings(text, c)
+}
+
+/// Fills unknown contents and inserts `Unrecorded` changes wherever two neighbouring recorded
+/// states do not meet. `heads` and `disks` hold one body per file (`.Unknown` when not read).
+/// A guessed base counts only if the recorded patch applies to it with exact context.
+pub fn Session.resolve(mut s: Session, heads: Vec<Body>, disks: Vec<Body>) {
+    let last: Vec<Option<u64>> = Vec.filled<Option<u64>>(s.files.len(), .None)
+    for i in 0..s.changes.len() {
+        let f = s.changes[i].file
+        if s.changes[i].kind is .Unrecorded { continue }
+        let tries: Vec<Body> = []
+        if s.changes[i].before.known() { tries.push(s.changes[i].before.clone()) }
+        else {
+            if last[f] is .Some(p) { tries.push(s.changes[p].after.clone()) }
+            tries.push(s.changes[i].seen.clone())
+            if last[f].is_none() && f < heads.len() { tries.push(heads[f].clone()) }
+        }
+        for t in tries {
+            if s.changes[i].after.known() && s.changes[i].before.known() { break }
+            if t is .Unknown { continue }
+            if s.changes[i].after.known() {
+                s.changes[i].before = t.clone()
+            } else if replay(t.text(), s.changes[i]) is .Some(done) {
+                s.changes[i].before = t.clone()
+                s.changes[i].after = .Text(done)
+            }
+        }
+        last[f] = .Some(i)
+    }
+    // Backwards from the next known state, or from disk after the last change.
+    let next: Vec<Body> = [d.clone() for d in disks]
+    let i = s.changes.len()
+    while i > 0 {
+        i -= 1
+        let f = s.changes[i].file
+        if f < next.len() {
+            if !s.changes[i].after.known() && next[f] is .Text(t) {
+                if apply_hunks(t, s.changes[i].hunks, true) is .Some(b) {
+                    s.changes[i].after = .Text(t.clone())
+                    s.changes[i].before = .Text(b)
+                }
+            }
+            next[f] = s.changes[i].before.clone()
+        }
+    }
+    s.mark_gaps()
+}
+
+priv fn Session.mark_gaps(mut s: Session) {
+    let prev: Vec<Body> = Vec.filled<Body>(s.files.len(), .Unknown)
+    let out: Vec<Change> = []
+    for c in std.mem.take(mut s.changes) {
+        if prev[c.file].known() && !prev[c.file].same(c.before) {
+            out.push(Change { prompt: c.prompt, file: c.file, kind: .Unrecorded, time: c.time.clone(), before: prev[c.file].clone(), after: c.before.clone(), hunks: [] })
+        }
+        prev[c.file] = c.after.clone()
+        out.push(c.clone())
+    }
+    s.changes = move out
+}
+
+/// `parse` plus everything provable from the log alone.
+pub fn load(bytes: [u8]) -> Session {
+    let s = parse(bytes)
+    s.resolve([], Vec.filled<Body>(s.files.len(), .Unknown))
+    s
+}
+
+/// The file as it stood once prompt `p` had finished.
+pub fn Session.body_at(s: Session, file: u64, p: u64) -> Body {
+    let found: Option<u64> = .None
+    let first: Option<u64> = .None
+    for i in 0..s.changes.len() {
+        if s.changes[i].file == file {
+            if first.is_none() { first = .Some(i) }
+            if s.changes[i].prompt <= p { found = .Some(i) }
+        }
+    }
+    if found is .Some(i) { return s.changes[i].after.clone() }
+    if first is .Some(i) { return s.changes[i].before.clone() }
+    .Unknown
+}
+
+/// The file before the session's first change to it.
+pub fn Session.base(s: Session, file: u64) -> Body {
+    for c in s.changes { if c.file == file { return c.before.clone() } }
+    .Unknown
+}
