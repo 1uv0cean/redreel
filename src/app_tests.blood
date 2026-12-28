@@ -217,7 +217,7 @@ test "another session is not opened over an unsaved note" {
     provide { std.sys.Host } {
         let s = demo()?
         let w = ui.Scene.new<Msg>(1280.0, 820.0)
-        s.logs = redreel.workspace.logs_beside("fixtures/demo-session.jsonl")
+        s.logs = redreel.workspace.logs_like(redreel.workspace.Homes { claude: "/none", codex: "/none" }, "fixtures/demo-session.jsonl", "/demo/shop")
         assert s.logs.len() == 1 && s.logs[0].title.starts_with("Show a formatted total") && s.logs[0].when.len() == 16
         press(mut w, mut s, "c,text:x")
         send(mut s, .OpenSession { ix: 0 })

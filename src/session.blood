@@ -1,4 +1,5 @@
-/// Read-only Claude Code session log parser: JSONL records in, prompt-indexed file history out.
+/// Read-only session log parser for Claude Code and Codex: JSONL records in, prompt-indexed file
+/// history out.
 /// Pure: it takes bytes and never touches the file system.
 namespace redreel.session
 
@@ -47,6 +48,8 @@ pub struct Session {
     priv seen: Map<str, str>
     priv file_ix: Map<str, u64>
     priv prompt_ix: Map<str, u64>
+    /// The Codex turn now running.
+    priv turn: str = ""
 }
 
 pub fn Body.text(b: Body) -> str { match b { .Text(t) => t.clone(), _ => "" } }
@@ -179,6 +182,8 @@ priv fn record(mut s: Session, line: [u8]) fails { std.json.Bad } {
     // Lines can be many megabytes, so this passes over the fields once instead of once per field.
     let c = std.json.Cursor.new(line)
     let (id, time, cwd) = ("", "", "")
+    let kind = ""
+    let payload: Option<std.json.Cursor> = .None
     let user = false
     let hidden = false
     let result: Option<std.json.Cursor> = .None
@@ -186,9 +191,12 @@ priv fn record(mut s: Session, line: [u8]) fails { std.json.Bad } {
     while c.next_field()? is .Some(f) {
         let key = std.text.from_utf8_slice(f.key_raw) ?? ""
         if key == "type" {
-            if f.value.as_str()? != "user" { return }
-            user = true
+            kind = f.value.as_str()?
+            // The two tools share no record type, so a line says by itself whose it is.
+            user = kind == "user"
+            if !user && kind != "session_meta" && kind != "turn_context" && kind != "event_msg" { return }
         }
+        else if key == "payload" { payload = .Some(f.value) }
         else if key == "cwd" { cwd = text_or_none(f.value)? }
         else if key == "promptId" { id = text_or_none(f.value)? }
         else if key == "timestamp" { time = text_or_none(f.value)? }
@@ -196,7 +204,7 @@ priv fn record(mut s: Session, line: [u8]) fails { std.json.Bad } {
         else if key == "message" { message = .Some(f.value) }
         else if key == "isMeta" || key == "isCompactSummary" || key == "isVisibleInTranscriptOnly" { if f.value.kind()? is .Bool { hidden = hidden || f.value.as_bool()? } }
     }
-    if !user { return }
+    if !user { if payload is .Some(p) { codex_record(mut s, kind, time, p)? }; return }
     if s.cwd.is_empty() { s.cwd = cwd }
     if id.is_empty() { return }
     let text = if hidden || result.is_some() { "" } else if message is .Some(m) { prompt_text(m)? } else { "" }
@@ -228,6 +236,98 @@ priv fn record(mut s: Session, line: [u8]) fails { std.json.Bad } {
     if s.seen.lookup(path) is .Some(t) { change.seen = .Text(t) }
     let _ = s.seen.remove(path)
     s.changes.push(move change)
+}
+
+/// One Codex record. A turn is a prompt; versions before 0.150 name some events differently.
+priv fn codex_record(mut s: Session, kind: str, time: str, p: std.json.Cursor) fails { std.json.Bad } {
+    let turn = p.str_or("turn_id", "")?
+    if kind == "session_meta" {
+        // A resumed or forked session repeats the header of the one it came from.
+        if s.cwd.is_empty() { s.cwd = p.str_or("cwd", "")? }
+        return
+    }
+    if !turn.is_empty() { s.turn = turn.clone() }
+    if kind != "event_msg" { return }
+    let what = p.str_or("type", "")?
+    if what == "user_message" { return codex_prompt(mut s, time, p.str_or("message", "")?) }
+    if what == "exec_command_end" { return codex_shell(mut s) }
+    if what == "patch_apply_end" { if p.bool_or("success", true)? { codex_changes(mut s, time, p)? }; return }
+    if what != "item_completed" { return }
+    let .Some(i) = p.opt_field("item")? else { return }
+    let item = i.str_or("type", "")?
+    if item == "CommandExecution" { codex_shell(mut s) }
+    else if item == "FileChange" { if i.str_or("status", "")? != "failed" { codex_changes(mut s, time, i)? } }
+    else if item == "UserMessage" {
+        let text = ""
+        let .Some(parts) = i.opt_field("content")? else { return }
+        while parts.next_elem()? is .Some(e) {
+            if e.str_or("type", "")? != "text" { continue }
+            if !text.is_empty() { text.push("\n") }
+            text.push(e.str_or("text", "")?)
+        }
+        codex_prompt(mut s, time, text)
+    }
+}
+
+/// Early logs may hold a message before any turn is named.
+priv fn codex_turn(s: Session) -> str { if s.turn.is_empty() { "start" } else { s.turn.clone() } }
+
+priv fn codex_prompt(mut s: Session, time: str, text: str) {
+    let p = prompt_index(mut s, codex_turn(s), time)
+    if s.prompts[p].text.is_empty() { s.prompts[p].text = text.trim() }
+}
+
+/// Counted only under a prompt that exists: commands alone do not make one.
+priv fn codex_shell(mut s: Session) { if s.prompt_ix.lookup(codex_turn(s)) is .Some(p) { s.prompts[p].shell_runs += 1 } }
+
+/// `changes` maps each path to an added or deleted file's content, or a unified diff.
+// ponytail: a renamed file keeps its old name here; follow `move_path` if renames turn out to be common (1 in 5143).
+priv fn codex_changes(mut s: Session, time: str, from: std.json.Cursor) fails { std.json.Bad } {
+    let .Some(all) = from.opt_field("changes")? else { return }
+    if !(all.kind()? is .Object) { return }
+    while all.next_field()? is .Some(f) {
+        let what = f.value.str_or("type", "")?
+        let body: Body = match f.value.opt_str("content")? { .Some(t) => .Text(move t), .None => .Unknown }
+        let hunks = hunks_of(f.value.str_or("unified_diff", "")?)
+        let path = f.key_str()?
+        if path.is_empty() { continue }
+        if !path.starts_with("/") { path = "${s.cwd}/${path}" }
+        s.changes.push(Change {
+            prompt: prompt_index(mut s, codex_turn(s), time)
+            file: file_index(mut s, path)
+            kind: if what == "add" { .Create } else { .Edit }
+            time: time.clone()
+            before: if what == "add" { .Missing } else if what == "delete" { body.clone() } else { .Unknown }
+            after: if what == "add" { body.clone() } else if what == "delete" { .Missing } else { .Unknown }
+            hunks
+        })
+    }
+}
+
+/// The hunks of a unified diff of one file.
+pub fn hunks_of(text: str) -> Vec<Hunk> {
+    let out: Vec<Hunk> = []
+    if text.is_empty() { return out }
+    let ls = text.split("\n")
+    if ls[ls.len() - 1].is_empty() { ls.truncate(ls.len() - 1) }
+    for l in ls {
+        if l.starts_with("@@ -") {
+            let parts = l.split(" ")
+            if parts.len() < 3 { return [] }
+            let (a, an) = span_of(parts[1])
+            let (b, bn) = span_of(parts[2])
+            // Unified diffs write the start of an empty range one lower than Claude's logs do.
+            out.push(Hunk { old_start: if an == 0 { a + 1 } else { a }, old_lines: an, new_start: if bn == 0 { b + 1 } else { b }, new_lines: bn, lines: [] })
+        } else if out.len() > 0 { let k = out.len() - 1; out[k].lines.push(l.clone()) }
+    }
+    out
+}
+
+/// "-12,3" as (12, 3); a missing count is 1.
+priv fn span_of(s: str) -> (u64, u64) {
+    let digits = s.replace("-", "").replace("+", "")
+    let parts = digits.split(",")
+    (std.num.parse_u64(parts[0]) catch { _ => 0 }, if parts.len() > 1 { std.num.parse_u64(parts[1]) catch { _ => 0 } } else { 1 })
 }
 
 priv fn text_or_none(c: std.json.Cursor) -> str fails { std.json.Bad } { if c.kind()? is .Str { c.as_str()? } else { "" } }

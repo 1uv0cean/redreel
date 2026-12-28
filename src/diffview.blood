@@ -105,7 +105,7 @@ pub fn prompt_sections(w: redreel.workspace.Workspace, pos: u64) -> Vec<Section>
             end = n.after.clone()
             i += 1
         }
-        let tag = if c.kind is .Unrecorded { OUTSIDE } else if c.before is .Missing { "new file" } else { "" }
+        let tag = if c.kind is .Unrecorded { OUTSIDE } else if c.before is .Missing { "new file" } else if end is .Missing { "deleted" } else { "" }
         out.push(section(path, tag, c.before, end))
     }
     out

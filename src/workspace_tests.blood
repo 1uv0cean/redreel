@@ -87,10 +87,10 @@ test "the newest log of a project folder is found by its encoded name" {
         defer std.r#test.TempDir.close_quiet(move t)
         let folder = "${t.path()}/.claude/projects/-w-my-app"
         std.sys.Fs.make_dir_all(folder)?
-        assert newest_log(t.path(), "/w/my.app") is .None
+        assert newest_log(Homes { claude: "${t.path()}/.claude", codex: "/none" }, "/w/my.app") is .None
         std.sys.write_text("${folder}/a.jsonl", "")?
         std.sys.write_text("${folder}/notes.txt", "")?
-        assert newest_log(t.path(), "/w/my.app") is .Some(p) && p.ends_with("a.jsonl")
+        assert newest_log(Homes { claude: "${t.path()}/.claude", codex: "/none" }, "/w/my.app") is .Some(p) && p.ends_with("a.jsonl")
     }
 }
 
@@ -169,5 +169,43 @@ test "work committed after the session is progress, not a reversion" {
         for f in real { for h in f.hunks { if h.status is .Reverted { assert f.file == user } } }
         // A file only Git knows is read from the commit the session began on.
         assert w.starts.len() == w.session.files.len() && w.logged <= w.session.files.len()
+    }
+}
+
+test "both tools' logs of a project are found, newest first, without agents or other projects" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("redreel")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let h = Homes { claude: "${t.path()}/claude", codex: "${t.path()}/codex" }
+        assert newest_log(h, "/my/app").is_none()
+        let day = "${h.codex}/sessions/2026/01/02"
+        std.sys.Fs.make_dir_all("${h.claude}/projects/-my-app")?
+        std.sys.Fs.make_dir_all(day)?
+        std.sys.write_text("${h.claude}/projects/-my-app/c.jsonl", "{\"type\":\"user\",\"cwd\":\"/my/app\",\"promptId\":\"a\",\"message\":{\"content\":\"from claude\"}}\n")?
+        let meta = "{\"type\":\"session_meta\",\"payload\":{\"cwd\":\"/my/app\",\"source\":\"cli\"}}\n{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"from codex\"}}\n"
+        sh(t.path(), "touch -t 202601010000 claude/projects/-my-app/c.jsonl")?
+        std.sys.write_text("${day}/r.jsonl", meta)?
+        std.sys.write_text("${day}/agent.jsonl", meta.replace("\"cli\"", "{\"subagent\":{}}"))?
+        std.sys.write_text("${day}/other.jsonl", meta.replace("/my/app", "/my/app2"))?
+        assert (newest_log(h, "/my/app") ?? "") == "${day}/r.jsonl"
+        let all = logs_like(h, "${day}/r.jsonl", "/my/app")
+        assert [l.title.clone() for l in all] == ["from codex", "from claude"] && all[0].codex && !all[1].codex
+    }
+}
+
+test "files in another repository are compared with that repository" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("redreel")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = std.path.resolve(t.path())?
+        sh(dir, "mkdir app lib && cd lib && git init -q && printf 'a\\nb\\n' > x.txt && git add -A && GIT_COMMITTER_DATE=2025-01-01T00:00:00Z ${GIT} commit -qm base && printf 'a\\nB\\n' > x.txt")?
+        let log = "{\"type\":\"user\",\"cwd\":\"${dir}/app\",\"promptId\":\"p\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"toolUseResult\":{\"filePath\":\"${dir}/lib/x.txt\",\"oldString\":\"b\",\"newString\":\"B\",\"structuredPatch\":[{\"oldStart\":1,\"oldLines\":2,\"newStart\":1,\"newLines\":2,\"lines\":[\" a\",\"-b\",\"+B\"]}]}}\n"
+        let w = from_session(redreel.session.parse(log))
+        assert w.has_git && w.head_note == "" && w.heads[0] == redreel.session.Body.Text("a\nb\n")
+        assert w.session.body_at(0, 0) == redreel.session.Body.Text("a\nB\n") && w.disks[0].same(w.session.body_at(0, 0))
+        // The project folder is gone and so is the file: nothing to say about the disk.
+        sh(dir, "rm -rf app lib")?
+        let gone = from_session(redreel.session.parse(log))
+        assert !gone.has_tree && gone.disks[0] is .Unknown
     }
 }

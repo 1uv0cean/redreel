@@ -711,14 +711,14 @@ priv fn headline(text: str, most: u64) -> str {
 
 priv fn session_list(s: State, mut v: ui.View<Msg>) {
     let view = std.num.max<f32>(SIDE_ROW, v.height() - 130.0)
-    if s.logs.len() == 0 { v.text("none", "No other sessions in this folder", text_style(mut v, 12.0, ui.FACE_REGULAR, MUTED)); return }
+    if s.logs.len() == 0 { v.text("none", "No other sessions of this project", text_style(mut v, 12.0, ui.FACE_REGULAR, MUTED)); return }
     let at = window(s.logs_offset, s.logs.len(), SIDE_ROW, view)
     v.list("logs", ui.Box { h: .Fill }, at) { mut v =>
         for i in at.first..at.end {
             let row = v.style(ui.Style { pad: ui.Insets.xy(PAD, 8.0), clip_children: true, bg: .Some(rgb(PANEL)), hover_bg: .Some(tint(BLUE, 0.08)) })
             v.col_ix(i, ui.Box { h: .Fixed(SIDE_ROW), style: row, gap: 3.0 }) { mut v =>
                 v.on_click(.OpenSession { ix: i })
-                v.text("when", s.logs[i].when, text_style(mut v, 12.0, ui.FACE_SEMIBOLD, MUTED))
+                v.text("when", "${s.logs[i].when}  ${if s.logs[i].codex { "Codex" } else { "Claude Code" }}", text_style(mut v, 12.0, ui.FACE_SEMIBOLD, MUTED))
                 let title = headline(s.logs[i].title, 74)
                 v.text("title", if title.is_empty() { "No prompt text near the start of this log" } else { title }, text_style(mut v, 12.0, ui.FACE_REGULAR, TEXT))
             }

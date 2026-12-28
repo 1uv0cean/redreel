@@ -143,3 +143,28 @@ test "edits of a subagent join the prompt they ran under, in time order" {
     assert !lone.changes[0].after.known() && !lone.changes[0].before.known()
     assert lone.changes[0].shown_hunks()[0].lines == ["-two", "+TWO"]
 }
+
+priv fn codex(kind: str, payload: str) -> str { "{\"timestamp\":\"2026-01-01T00:00:00Z\",\"type\":\"${kind}\",\"payload\":${payload}}\n" }
+
+test "a Codex log gives prompts, contents, deletions and shell runs, in both spellings" {
+    let head = codex("session_meta", "{\"id\":\"s\",\"cwd\":\"/p\"}")
+    let ask = "${codex("event_msg", "{\"type\":\"task_started\",\"turn_id\":\"t1\"}")}${codex("event_msg", "{\"type\":\"item_completed\",\"turn_id\":\"t1\",\"item\":{\"type\":\"UserMessage\",\"content\":[{\"type\":\"text\",\"text\":\"add it\"}]}}")}"
+    let add = "{\"/p/한글.txt\":{\"type\":\"add\",\"content\":\"a\\nb\\nc\\n\"}}"
+    let edit = "{\"/p/한글.txt\":{\"type\":\"update\",\"unified_diff\":\"@@ -1,3 +1,2 @@\\n a\\n-b\\n c\\n\",\"move_path\":null}}"
+    let drop = "{\"/p/한글.txt\":{\"type\":\"delete\",\"content\":\"a\\nc\\n\"}}"
+    let now = "${head}${ask}${codex("event_msg", "{\"type\":\"item_completed\",\"turn_id\":\"t1\",\"item\":{\"type\":\"FileChange\",\"status\":\"completed\",\"changes\":${add}}}")}${codex("event_msg", "{\"type\":\"item_completed\",\"turn_id\":\"t1\",\"item\":{\"type\":\"CommandExecution\"}}")}${codex("event_msg", "{\"type\":\"item_completed\",\"turn_id\":\"t1\",\"item\":{\"type\":\"FileChange\",\"status\":\"failed\",\"changes\":${drop}}}")}"
+    let old = "${codex("turn_context", "{\"turn_id\":\"t2\",\"cwd\":\"/p\"}")}${codex("event_msg", "{\"type\":\"user_message\",\"message\":\"now cut\"}")}${codex("event_msg", "{\"type\":\"patch_apply_end\",\"turn_id\":\"t2\",\"success\":true,\"changes\":${edit}}")}${codex("event_msg", "{\"type\":\"task_started\",\"turn_id\":\"t3\"}")}${codex("event_msg", "{\"type\":\"patch_apply_end\",\"turn_id\":\"t3\",\"success\":true,\"changes\":${drop}}")}"
+    let s = load("${now}${old}")
+    assert s.cwd == "/p" && s.skipped == 0 && s.files == ["/p/한글.txt"]
+    assert s.prompts.len() == 3 && s.prompts[0].text == "add it" && s.prompts[1].text == "now cut" && s.prompts[0].shell_runs == 1
+    assert s.body_at(0, 0) == Body.Text("a\nb\nc\n") && s.body_at(0, 1) == Body.Text("a\nc\n") && s.body_at(0, 2) == Body.Missing
+    assert s.changes.len() == 3 && s.base(0) == Body.Missing
+}
+
+test "unified diffs read back to the hunks they came from" {
+    let grow = hunks_of("@@ -0,0 +1,2 @@\n+x\n+y\n")
+    assert apply_hunks("", grow, false) == .Some("x\ny\n") && apply_hunks("x\ny\n", grow, true) == .Some("")
+    let two = hunks_of("@@ -1 +1 @@\n-a\n+b\n@@ -3,1 +3,0 @@\n-c\n")
+    assert two.len() == 2 && apply_hunks("a\nm\nc\n", two, false) == .Some("b\nm\n")
+    assert hunks_of("").len() == 0 && hunks_of("@@ -").len() == 0
+}

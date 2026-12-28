@@ -50,14 +50,14 @@ pub fn read_disk(path: str) -> redreel.session.Body needs { std.sys.Fs } {
 
 /// `root` is the repository folder as the log spells it. `pkg/git` reports it with symbolic links
 /// resolved, so on macOS a log under /tmp or /var would match none of its paths.
-struct Head { root: str, repo: git.Repo, store: git.object.Store, tree: Option<git.Oid> }
+struct Head { root: str, repo: git.Repo, store: git.object.Store, tree: Option<git.Oid>, first: Option<git.Oid> }
 
 /// Fails with `NotARepo` outside a repository. A repository without commits has no tree: every file is Missing.
 priv fn open_head(cwd: str) -> Head needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
     let repo = git.open(cwd)?
     let store = git.object.Store.open(repo)?
     let tree: Option<git.Oid> = if git.refs.resolve_head(repo)? is .Some(id) { .Some(store.peel_to_tree(id)?) } else { .None }
-    Head { root: logged_root(cwd) ?? repo.root.clone(), repo: move repo, store: move store, tree }
+    Head { root: logged_root(cwd) ?? repo.root.clone(), repo: move repo, store: move store, tree, first: tree }
 }
 
 priv fn logged_root(cwd: str) -> Option<str> needs { std.sys.Fs } {
@@ -221,46 +221,70 @@ pub fn subagent_logs(log: str) -> Vec<str> needs { std.sys.Fs } {
 pub fn from_session(move s: redreel.session.Session) -> Workspace needs { std.sys.Fs, std.sys.Clock } {
     for i in 0..s.prompts.len() { s.prompts[i].clock = local_clock(s.prompts[i].time) }
     let logged = s.files.len()
-    let has_tree = !s.cwd.is_empty() && (std.sys.Fs.exists(s.cwd) ?? false)
+    let here = !s.cwd.is_empty() && (std.sys.Fs.exists(s.cwd) ?? false)
     let head_note = ""
-    let head: Option<Head> = .None
-    if has_tree {
-        head = try { .Some(open_head(s.cwd)?) } catch {
-            git.Error.NotARepo => .None
-            _ => { head_note = "Git HEAD unreadable, using the session start"; .None }
-        }
+    let began: Option<i64> = if s.prompts.len() > 0 { try { .Some(std.time.parse_rfc3339(s.prompts[0].time)?.ns / 1_000_000_000) } catch { _ => .None } } else { .None }
+    let repos: Vec<Head> = []
+    let home: Option<u64> = if here { repo_of(mut repos, mut head_note, s.cwd, began) } else { .None }
+    if home is .Some(k) {
+        let more = untouched_changes(repos[k], s.files) catch { _ => { head_note = "Git status unreadable, only recorded files shown"; [] } }
+        for p in more { s.add_file(p) }
     }
+    // An agent also edits other repositories and worktrees, so each file is looked up in its own.
+    let by_folder: Map<str, Option<u64>> = Map.new()
     let heads: Vec<redreel.session.Body> = []
     let starts: Vec<redreel.session.Body> = []
-    let has_git = head.is_some()
-    match move head {
-        .Some(h) => {
-            let more = untouched_changes(h, s.files) catch { _ => { head_note = "Git status unreadable, only recorded files shown"; [] } }
-            for p in more { s.add_file(p) }
-            let tree = h.tree
-            for p in s.files { heads.push(read_head(mut h, tree, p)) }
-            let began: Option<i64> = if s.prompts.len() > 0 { try { .Some(std.time.parse_rfc3339(s.prompts[0].time)?.ns / 1_000_000_000) } catch { _ => .None } } else { .None }
-            // An unreadable or shallow history leaves HEAD as the best guess.
-            let first = if began is .Some(t) { tree_at(mut h, t) catch { _ => tree } } else { tree }
-            for i in 0..s.files.len() { starts.push(if first == tree { heads[i].clone() } else { read_head(mut h, first, s.files[i]) }) }
+    let disks: Vec<redreel.session.Body> = []
+    let lost: u64 = 0
+    let found = here
+    for p in s.files {
+        let folder = std.path.parent(p) ?? "/"
+        let at = match by_folder.lookup(folder) {
+            .Some(k) => k
+            .None => { let k = repo_of(mut repos, mut head_note, folder, began); by_folder.insert(folder.clone(), k); k }
         }
-        .None => ()
+        match at {
+            .Some(k) => {
+                let (tree, first) = (repos[k].tree, repos[k].first)
+                let now = read_head(mut repos[k], tree, p)
+                if now is .Unknown { lost += 1 }
+                starts.push(if first == tree { now.clone() } else { read_head(mut repos[k], first, p) })
+                heads.push(move now)
+            }
+            .None => { heads.push(.Unknown); starts.push(.Unknown) }
+        }
+        // With the project folder gone, its files were not deleted one by one: nothing is known.
+        let gone = !here && (s.cwd.is_empty() || p.starts_with("${s.cwd}/"))
+        let disk: redreel.session.Body = if gone { .Unknown } else { read_disk(p) }
+        if !gone && !(disk is .Missing) { found = true }
+        disks.push(move disk)
     }
-    let disks = [if has_tree { read_disk(p) } else { redreel.session.Body.Unknown } for p in s.files]
+    // No trace of the project here: a log from elsewhere, not a tree with everything deleted.
+    if !found { for i in 0..disks.len() { disks[i] = .Unknown } }
     s.resolve(starts, disks)
-    // What the log proves beats what was committed: work can be uncommitted when a session starts.
     for i in 0..s.files.len() {
+        // What the log proves beats what was committed: work can be uncommitted when a session starts.
         let known = s.base(i)
-        if i >= starts.len() { starts.push(known.clone()) } else if known.known() { starts[i] = known.clone() }
+        if known.known() { starts[i] = known.clone() }
+        // Without a repository the state before the session stands in for HEAD.
+        if heads[i] is .Unknown { heads[i] = move known }
     }
-    // Without a repository, or outside it, the state before the session stands in for HEAD.
-    let gaps: u64 = 0
-    for i in 0..s.files.len() {
-        if i >= heads.len() { heads.push(s.base(i)) }
-        else if heads[i] is .Unknown { heads[i] = s.base(i); gaps += 1 }
+    if lost > 0 { head_note = "${lost} not readable at HEAD, using the session start" }
+    Workspace { session: move s, heads: move heads, disks: move disks, starts: move starts, logged, has_git: repos.len() > 0, has_tree: found, head_note }
+}
+
+/// The repository `folder` is in, as an index into `repos`, opened on first use.
+priv fn repo_of(mut repos: Vec<Head>, mut note: str, folder: str, began: Option<i64>) -> Option<u64> needs { std.sys.Fs } {
+    let .Some(root) = logged_root(folder) else { return .None }
+    for i in 0..repos.len() { if repos[i].root == root { return .Some(i) } }
+    let h = open_head(root) catch {
+        git.Error.NotARepo => return .None
+        _ => { note = "Git HEAD unreadable, using the session start"; return .None }
     }
-    if gaps > 0 { head_note = "${gaps} not readable at HEAD, using the session start" }
-    Workspace { session: move s, heads: move heads, disks: move disks, starts: move starts, logged, has_git, has_tree, head_note }
+    // An unreadable or shallow history leaves HEAD as the best guess.
+    if began is .Some(t) { h.first = tree_at(mut h, t) catch { _ => h.tree } }
+    repos.push(move h)
+    .Some(repos.len() - 1)
 }
 
 /// Timeline positions: one per prompt, then the working tree when there is one.
@@ -302,59 +326,108 @@ pub fn Workspace.reviewed(w: Workspace, c: Checkpoint) -> Vec<redreel.session.Bo
     [c.bodies.lookup(w.session.files[i]) ?? w.session.base(i) for i in 0..w.session.files.len()]
 }
 
-/// The newest session log Claude Code keeps for project folder `dir`.
-pub fn newest_log(home: str, dir: str) -> Option<str> needs { std.sys.Fs } {
+/// Where the two tools keep their logs.
+pub struct Homes { pub claude: str, pub codex: str }
+
+pub fn Homes.find() -> Homes needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    Homes { claude: std.sys.Env.var("CLAUDE_CONFIG_DIR") ?? "${home}/.claude", codex: std.sys.Env.var("CODEX_HOME") ?? "${home}/.codex" }
+}
+
+/// The folder Claude Code keeps the logs of project `dir` in.
+priv fn claude_folder(h: Homes, dir: str) -> str {
     let key = std.bytes.Bytes.new()
     for i in 0..dir.len() {
         let c = dir.byte(i)
         let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
         key.push_byte(if plain { c } else { '-' })
     }
-    let folder = "${home}/.claude/projects/${key.to_str() ?? ""}"
-    let best: Option<str> = .None
-    let newest: i64 = 0
-    for e in std.sys.Fs.list(folder) ?? [] {
-        if !e.name.ends_with(".jsonl") { continue }
-        let path = "${folder}/${e.name}"
-        let at = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => continue }
-        if best.is_none() || at.modified.ns > newest { best = .Some(path); newest = at.modified.ns }
-    }
-    best
+    "${h.claude}/projects/${key.to_str() ?? ""}"
 }
 
-/// One session log to choose from.
-pub struct LogRef { pub path: str, pub title: str, pub when: str, pub modified: i64 }
+/// The newest session log of either tool for project folder `dir`.
+pub fn newest_log(h: Homes, dir: str) -> Option<str> needs { std.sys.Fs } {
+    let all = logs_in(claude_folder(h, dir), false)
+    all.append_move(codex_logs(h, dir))
+    sort_logs(mut all)
+    if all.len() > 0 { .Some(all[0].path.clone()) } else { .None }
+}
 
-const MAX_LOGS: u64 = 200
-const HEAD_BYTES: u64 = 65_536
+priv fn sort_logs(mut all: Vec<LogRef>) { all.sort_by({ a, b => b.modified.cmp(a.modified) }) }
 
-/// The session logs in the folder of `log`, newest first, each named by its first prompt.
-pub fn logs_beside(log: str) -> Vec<LogRef> needs { std.sys.Fs, std.sys.Clock } {
-    let folder = std.path.parent(log) ?? "."
+priv fn logs_in(folder: str, codex: bool) -> Vec<LogRef> needs { std.sys.Fs } {
     let out: Vec<LogRef> = []
     for e in std.sys.Fs.list(if folder.is_empty() { "." } else { folder }) ?? [] {
         if !e.name.ends_with(".jsonl") { continue }
         let path = std.path.join(folder, e.name)
         let at = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => continue }
-        let when = try { std.time.format_civil(std.time.local(at.modified)?, "%Y-%m-%d %H:%M") } catch { _ => "" }
-        out.push(LogRef { path, title: "", when, modified: at.modified.ns })
+        out.push(LogRef { path, title: "", when: "", modified: at.modified.ns, codex })
     }
-    out.sort_by({ a, b => b.modified.cmp(a.modified) })
-    if out.len() > MAX_LOGS { out.truncate(MAX_LOGS) }
-    for i in 0..out.len() { out[i].title = title_of(out[i].path) }
     out
 }
 
-/// The first prompt near the start of a log. Logs can be huge, so only the start is read.
+/// Codex files its logs by day, not by project, but each names its folder in the first bytes.
+/// Logs of agents another session started are left out.
+priv fn codex_logs(h: Homes, dir: str) -> Vec<LogRef> needs { std.sys.Fs } {
+    let want = "\"cwd\":${std.json.encode(dir)}"
+    let out: Vec<LogRef> = []
+    let root = "${h.codex}/sessions"
+    for y in std.sys.Fs.list(root) ?? [] {
+        for m in std.sys.Fs.list("${root}/${y.name}") ?? [] {
+            for d in std.sys.Fs.list("${root}/${y.name}/${m.name}") ?? [] {
+                for x in logs_in("${root}/${y.name}/${m.name}/${d.name}", true) {
+                    if !holds(start_of(x.path, 1024), want) { continue }
+                    if !holds(start_of(x.path, HEAD_BYTES), "\"source\":{\"subagent\"") { out.push(x.clone()) }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn holds(bytes: std.bytes.Bytes, want: str) -> bool { std.bytes.find(bytes, 0, bytes.len(), std.bytes.of_str(want)) < bytes.len() }
+
+/// One session log to choose from.
+pub struct LogRef { pub path: str, pub title: str, pub when: str, pub modified: i64, pub codex: bool }
+
+const MAX_LOGS: u64 = 200
+const HEAD_BYTES: u64 = 262_144
+
+/// The other sessions of the project, newest first, each named by its first prompt. A log from
+/// anywhere else is listed with its neighbours.
+pub fn logs_like(h: Homes, log: str, dir: str) -> Vec<LogRef> needs { std.sys.Fs, std.sys.Clock } {
+    let beside = std.path.parent(log) ?? ""
+    let claude = claude_folder(h, dir)
+    let out: Vec<LogRef> = []
+    if !dir.is_empty() {
+        out.append_move(logs_in(claude, false))
+        out.append_move(codex_logs(h, dir))
+    }
+    if beside != claude && !log.starts_with("${h.codex}/") { out.append_move(logs_in(beside, false)) }
+    sort_logs(mut out)
+    if out.len() > MAX_LOGS { out.truncate(MAX_LOGS) }
+    for i in 0..out.len() {
+        out[i].title = title_of(out[i].path)
+        out[i].when = try { std.time.format_civil(std.time.local(std.time.Timestamp { ns: out[i].modified })?, "%Y-%m-%d %H:%M") } catch { _ => "" }
+    }
+    out
+}
+
+/// The first prompt near the start of a log. Logs can be huge, so only the start is read, and
+/// the line cut off at its end is one `parse` skips.
 priv fn title_of(path: str) -> str needs { std.sys.Fs } {
+    for p in redreel.session.parse(start_of(path, HEAD_BYTES)).prompts { if !p.text.is_empty() { return p.text.clone() } }
+    ""
+}
+
+/// Up to `len` bytes from the start of a file, or nothing when it cannot be read.
+priv fn start_of(path: str, len: u64) -> std.bytes.Bytes needs { std.sys.Fs } {
     let head = std.bytes.Bytes.new()
-    // The last line is usually cut off here, which `parse` skips.
     try {
         let fd = std.sys.Fs.open(path, .Read)?
-        let got = try std.sys.Fs.read_at(fd, 0, HEAD_BYTES, mut head)
+        let got = try std.sys.Fs.read_at(fd, 0, len, mut head)
         std.sys.Fs.close(move fd)?
         let _ = move got?
-    } catch { std.sys.IoError { .. } => return "" }
-    for p in redreel.session.parse(head).prompts { if !p.text.is_empty() { return p.text.clone() } }
-    ""
+    } catch { std.sys.IoError { .. } => return std.bytes.Bytes.new() }
+    head
 }

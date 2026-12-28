@@ -30,7 +30,7 @@ pub fn main() -> u8 {
         if first == "--shot" && args.len() < 3 || first == "--summary" && args.len() < 2 { say(USAGE); return 2 }
         let log = if first == "--shot" { args[2].clone() } else if first == "--summary" { args[1].clone() } else { find_log(first) }
         if log.is_empty() {
-            say("redreel: no Claude Code session found for this folder. Pass a session file: redreel SESSION.jsonl")
+            say("redreel: no Claude Code or Codex session found for this folder. Pass a session file: redreel SESSION.jsonl")
             return 1
         }
         let src = redreel.workspace.Source.open(log) catch { e => { say("redreel: cannot read ${log}: $e"); return 1 } }
@@ -57,7 +57,7 @@ priv fn restore(mut s: redreel.app.State, dir: str, log: str) -> str needs { std
 priv fn find_log(arg: str) -> str needs { std.sys.Fs, std.sys.Env } {
     if arg.ends_with(".jsonl") { return arg.clone() }
     let folder = std.path.resolve(if arg.is_empty() { "." } else { arg }) catch { _ => return "" }
-    redreel.workspace.newest_log(std.sys.Env.var("HOME") ?? "", folder) ?? ""
+    redreel.workspace.newest_log(redreel.workspace.Homes.find(), folder) ?? ""
 }
 
 priv fn summary(s: redreel.session.Session) -> str {
@@ -69,7 +69,7 @@ priv fn summary(s: redreel.session.Session) -> str {
     "prompts ${s.prompts.len()}, files ${s.files.len()}, changes ${s.changes.len() - gaps} (${unknown} known only as hunks), unrecorded changes ${gaps}, unreadable lines ${s.skipped}\n"
 }
 
-priv fn window(move state: redreel.app.State, move src: redreel.workspace.Source, dir: str, move file: str) -> u8 needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+priv fn window(move state: redreel.app.State, move src: redreel.workspace.Source, dir: str, move file: str) -> u8 needs { ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let sh = ui.Window.open(W, H, "RedReel", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard { min_w_pt: 860.0, min_h_pt: 520.0 })
     if !sh.is_open() { say("redreel: could not open a window"); return 2 }
     defer sh.close()
@@ -100,7 +100,7 @@ priv fn window(move state: redreel.app.State, move src: redreel.workspace.Source
 }
 
 /// `update`, then the clipboard, saving or reading work it asked for.
-priv fn handle(host: u64, dir: str, mut src: redreel.workspace.Source, mut file: str, mut s: redreel.app.State, move msg: redreel.app.Msg, move cmds: ui.Cmds<redreel.app.Msg>) -> ui.Cmds<redreel.app.Msg> needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+priv fn handle(host: u64, dir: str, mut src: redreel.workspace.Source, mut file: str, mut s: redreel.app.State, move msg: redreel.app.Msg, move cmds: ui.Cmds<redreel.app.Msg>) -> ui.Cmds<redreel.app.Msg> needs { ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let poll = msg is .Poll
     let out = redreel.app.update(mut s, move msg, move cmds)
     if poll {
@@ -121,7 +121,7 @@ priv fn handle(host: u64, dir: str, mut src: redreel.workspace.Source, mut file:
             s.dirty = false
         } catch { e => { say("redreel: cannot save ${file}: $e"); s.toast = "Could not save your review" } }
     }
-    if s.picking && s.logs.len() == 0 { s.logs = redreel.workspace.logs_beside(src.log) }
+    if s.picking && s.logs.len() == 0 { s.logs = redreel.workspace.logs_like(redreel.workspace.Homes.find(), src.log, s.w.session.cwd) }
     if !s.picking { s.logs = [] }
     if std.mem.take(mut s.open) is .Some(next) {
         if s.dirty && !file.is_empty() { s.toast = "Your review is not saved yet, so this session stays open" }
@@ -159,7 +159,7 @@ priv fn input_of(key: str) -> ui.Input {
     .Key { key: .Char { ch: if key.is_empty() { 0 } else { key.byte(0).to_u32() } } }
 }
 
-priv fn shot(move s: redreel.app.State, log: str, png: str, keys: str) -> u8 needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+priv fn shot(move s: redreel.app.State, log: str, png: str, keys: str) -> u8 needs { ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let sh = ui.Window.open(W, H, "RedReel", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless {})
     if !sh.is_open() { say("redreel: no Metal surface"); return 2 }
     defer sh.close()
@@ -168,7 +168,7 @@ priv fn shot(move s: redreel.app.State, log: str, png: str, keys: str) -> u8 nee
     for k in keys.split(",") {
         if k.is_empty() { continue }
         w.input_with(mut s, input_of(k), redreel.app.draw, redreel.app.update)
-        if s.picking && s.logs.len() == 0 { s.logs = redreel.workspace.logs_beside(log) }
+        if s.picking && s.logs.len() == 0 { s.logs = redreel.workspace.logs_like(redreel.workspace.Homes.find(), log, s.w.session.cwd) }
         let _ = w.step_host_text_with(s, mut sh, sh.host_text(), redreel.app.draw)
     }
     // Nothing advances the clock without a window, so finish transitions by hand.
