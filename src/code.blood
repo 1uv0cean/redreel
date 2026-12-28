@@ -1,0 +1,107 @@
+/// Syntax-highlighted code storage: every line is lexed once, up front, into one flat span table,
+/// so drawing a frame never lexes and never allocates per token node.
+namespace redreel.code
+
+pub const ROW_H: f32 = 20.0
+pub const FONT_PT: f32 = 12.0
+
+@derive(Copy)
+pub struct LineRef { pub text_at: u64, pub text_len: u64, pub span_at: u64, pub span_len: u64 }
+
+pub struct Highlighted {
+    pub text: std.bytes.Bytes
+    pub lines: Vec<LineRef>
+    pub spans: Vec<syntax.Span>
+    /// `syntax.lex_line` clears its output, so each line lexes here before joining `spans`.
+    priv scratch: Vec<syntax.Span> = []
+}
+
+pub fn Highlighted.new() -> Highlighted {
+    Highlighted { text: std.bytes.Bytes.new(), lines: [], spans: [] }
+}
+
+/// File extension to a `pkg/syntax` language hint. Unknown extensions select plain text.
+pub fn language_of(path: str) -> str {
+    let dot: Option<u64> = .None
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if c == '/' { dot = .None } else if c == '.' { dot = .Some(i) }
+    }
+    match dot { .Some(i) => path[i + 1..path.len()], .None => "" }
+}
+
+/// Tabs become spaces and other control bytes a middle dot: a mono grid needs one column per char.
+pub fn display_line(line: str) -> str {
+    let plain = true
+    for i in 0..line.len() {
+        if line.byte(i) < 32 || line.byte(i) == 127 { plain = false }
+    }
+    if plain { return line.clone() }
+    let out = std.bytes.Bytes.with_capacity(line.len() + 16)
+    for i in 0..line.len() {
+        let c = line.byte(i)
+        if c == '\t' { out.push_str("    ") } else if c == '\r' { } else if c < 32 || c == 127 { out.push_str("·") } else { out.push_byte(c) }
+    }
+    out.to_str() ?? ""
+}
+
+/// Appends one line, continuing `lexer`'s multi-line state (block comments, templates, heredocs).
+pub fn Highlighted.push_line(mut h: Highlighted, mut lexer: syntax.Lexer, line: str) {
+    let shown = display_line(line)
+    let span_at = h.spans.len()
+    syntax.lex_line(mut lexer, shown, mut h.scratch)
+    h.spans.append_copy(h.scratch)
+    h.lines.push(LineRef { text_at: h.text.len(), text_len: shown.len(), span_at, span_len: h.spans.len() - span_at })
+    h.text.push_str(shown)
+}
+
+pub fn Highlighted.line(h: Highlighted, i: u64) -> str {
+    let l = h.lines[i]
+    std.text.from_utf8_slice(h.text.view_of()[l.text_at..l.text_at + l.text_len]) ?? ""
+}
+
+pub fn tone_rgb(t: syntax.Tone) -> u32 {
+    match t {
+        .Keyword => 0xff7b9c
+        .StringLit => 0xa5d6a7
+        .Comment => 0x7d8590
+        .Number | .Constant => 0xf2b866
+        .Type => 0x7fd4e8
+        .Function => 0xc6a5ff
+        .Property | .Parameter => 0x9ecbff
+        .Operator | .Punctuation => 0xa9b1bd
+        _ => 0xe2e6ec
+    }
+}
+
+/// Columns a UTF-8 prefix takes on the mono grid.
+/// ponytail: one column per scalar; East Asian wide glyphs drift, use measured text if that matters.
+priv fn columns(b: [u8], from: u64, to: u64) -> u64 {
+    let n: u64 = 0
+    for i in from..to { if (b[i] & 0xC0) != 0x80 { n += 1 } }
+    n
+}
+
+/// Paints line `i` into the row just opened: one flat paint mark per token, no layout nodes.
+/// `adv` is the mono advance in points and `max_x` where the row ends.
+pub fn paint_line<Msg>(mut v: ui.View<Msg>, h: Highlighted, i: u64, x: f32, adv: f32, max_x: f32) {
+    let l = h.lines[i]
+    let all = h.text.view_of()
+    let bytes = all[l.text_at..l.text_at + l.text_len]
+    let col: u64 = 0
+    for k in l.span_at..l.span_at + l.span_len {
+        let s = h.spans[k]
+        let w = columns(bytes, s.start, s.end)
+        let at = x + col.to_f32() * adv
+        if at > max_x { return }
+        if s.tone != .Space {
+            let piece = std.text.from_utf8_slice(bytes[s.start..s.end]) ?? ""
+            let _ = v.paint_text(piece, ui.PaintText {
+                at: ui.Rect.new(at, 2.0, w.to_f32() * adv + 2.0, 16.0)
+                color: ui.Color.from_rgb(tone_rgb(s.tone), 1.0)
+                font: ui.Font.sized(FONT_PT, ui.FACE_MONO)
+            })
+        }
+        col += w
+    }
+}

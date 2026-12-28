@@ -1,0 +1,109 @@
+/// M0 gate: scrolls 50,000 highlighted lines through `v.list` on a real offscreen Metal surface.
+namespace redreel.bench
+
+pub const LINES: u64 = 50_000
+const W: f32 = 1200.0
+const H: f32 = 800.0
+
+@derive(Copy, Eq)
+pub enum Msg { None }
+
+@derive(Copy, Eq)
+pub enum Mode { TokenNodes, CachedSpans }
+
+pub struct State { code: redreel.code.Highlighted, raw: Vec<str>, list: ui.VList, mode: Mode, adv: f32 }
+
+/// 50k lines of plausible TypeScript, varied so no two neighbours shape identically.
+pub fn source(n: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(n)
+    for i in 0..n {
+        let k = i % 8
+        out.push(
+            if k == 0 { "export async function load${i}(id: string, retries = ${i % 7}): Promise<User> {" }
+            else if k == 1 { "  // attempt ${i}: fall back to the cached copy when the request fails" }
+            else if k == 2 { "  const res = await fetch(`/api/users/$${id}?v=${i}`, { method: \"GET\" });" }
+            else if k == 3 { "  if (!res.ok && retries > ${i % 5}) { throw new HttpError(res.status, \"load ${i}\"); }" }
+            else if k == 4 { "  const body = (await res.json()) as { name: string; age: number };" }
+            else if k == 5 { "  return { id, name: body.name.trim(), age: Math.max(0, body.age - ${i}) };" }
+            else if k == 6 { "}" }
+            else { "" }
+        )
+    }
+    out
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let at = s.list.shown()
+    let bg = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x14171c, 1.0)) })
+    v.list("code", ui.Box { h: .Fill, style: bg }, at) { mut v =>
+        for i in at.first..at.end {
+            v.row_ix(i, ui.Box { h: .Fixed(redreel.code.ROW_H) }) { mut v =>
+                match s.mode {
+                    .CachedSpans => redreel.code.paint_line(mut v, s.code, i, 60.0, s.adv, W)
+                    .TokenNodes => {
+                        // The obvious version: re-lex on every frame, one text node per token.
+                        let lx = syntax.start("ts")
+                        let spans: Vec<syntax.Span> = []
+                        syntax.lex_line(mut lx, s.raw[i], mut spans)
+                        for k in 0..spans.len() {
+                            let st = v.style(ui.Style {
+                                color: .Some(ui.Color.from_rgb(redreel.code.tone_rgb(spans[k].tone), 1.0))
+                                font: ui.Font.sized(redreel.code.FONT_PT, ui.FACE_MONO)
+                            })
+                            v.text("t${k}", s.raw[i][spans[k].start..spans[k].end], st)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn pct(xs: Vec<u64>, p: u64) -> u64 { if xs.len() == 0 { 0 } else { xs[(xs.len() - 1) * p / 100] } }
+
+priv fn line(name: str, xs: Vec<u64>) -> str {
+    let s = xs.clone()
+    s.sort()
+    "  ${name}: p50 ${pct(s, 50)} us, p95 ${pct(s, 95)} us, p99 ${pct(s, 99)} us, max ${pct(s, 100)} us\n"
+}
+
+/// Runs one mode for `frames` frames of continuous scrolling and returns the report.
+pub fn measure(mode: Mode, frames: u64, png: str) -> str needs { ui.WindowHost } {
+    let raw = source(LINES)
+    let t0 = std.perf.now_ns()
+    let code = redreel.code.Highlighted.new()
+    let lx = syntax.start("ts")
+    for l in raw { code.push_line(mut lx, l) }
+    let lex_ms = (std.perf.now_ns() - t0) / 1_000_000
+    let heights = Vec.filled<i64>(LINES, ui.engine.units(redreel.code.ROW_H))
+    let heads = Vec.filled<bool>(LINES, false)
+    let sh = ui.Window.open(W, H, "redreel bench", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless {})
+    if !sh.is_open() { return "  no Metal surface: could not open a headless window\n" }
+    defer sh.close()
+    let probe = std.bytes.of_str("0000000000")
+    let adv = sh.host_text().line(ui.Font.sized(redreel.code.FONT_PT, ui.FACE_MONO), probe, 0, 10).w / 10.0
+    let s = State { code: move code, raw: move raw, list: ui.VList.from(LINES, 0, heights, heads, H, 200.0), mode, adv }
+    let w = ui.Scene.new<Msg>(W, H)
+    let cpu: Vec<u64> = []
+    let total: Vec<u64> = []
+    // Alternate small trackpad steps with whole-file jumps, so every frame shows new rows.
+    for f in 0..frames + 20 {
+        if f % 10 == 9 { let _ = s.list.scroll_to(ui.engine.units(((f * 7919) % LINES).to_f32() * redreel.code.ROW_H)) }
+        else { let _ = s.list.scroll_by(57.0) }
+        w.invalidate()
+        let a = std.perf.now_ns()
+        let kind = w.step_host_text_with(s, mut sh, sh.host_text(), draw)
+        let b = std.perf.now_ns()
+        let _ = sh.present_offscreen(mut w, kind, false)
+        let c = std.perf.now_ns()
+        if f >= 20 {
+            cpu.push((b - a) / 1000)
+            total.push((c - a) / 1000)
+        }
+    }
+    let out = "  lines ${LINES}, frames ${frames}, up-front lex ${lex_ms} ms, mono advance ${adv} pt\n"
+    out.push(line("build+layout+encode", cpu))
+    out.push(line("plus offscreen GPU render, waited on", total))
+    if png.len() > 0 { out.push("  png ${png}: ${sh.screenshot(png)}\n") }
+    out
+}

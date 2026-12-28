@@ -1,0 +1,27 @@
+namespace redreel.code
+
+test "highlighting keeps multi-line state and one span range per line" {
+    let h = Highlighted.new()
+    let lx = syntax.start("ts")
+    h.push_line(mut lx, "/* open")
+    h.push_line(mut lx, "still a comment */ let x = 1")
+    h.push_line(mut lx, "")
+    assert h.lines.len() == 3
+    assert h.line(1) == "still a comment */ let x = 1"
+    assert h.spans[h.lines[1].span_at].tone == syntax.Tone.Comment
+    assert h.lines[2].span_len == 0
+}
+
+test "unknown extensions fall back to plain text" {
+    assert language_of("/a/b.c/file") == ""
+    assert language_of("src/user.ts") == "ts"
+    let h = Highlighted.new()
+    let lx = syntax.start(language_of("notes.zzz"))
+    h.push_line(mut lx, "return if else")
+    for s in h.spans { assert s.tone != syntax.Tone.Keyword }
+}
+
+test "tabs and control bytes become grid-safe text" {
+    assert display_line("\tx\r") == "    x"
+    assert display_line("a\x07b") == "a·b"
+}

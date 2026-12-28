@@ -1,0 +1,10 @@
+namespace redreel.bench
+
+test "the list only realizes the rows near the viewport out of 50k" {
+    let heights = Vec.filled<i64>(LINES, ui.engine.units(20.0))
+    let list = ui.VList.from(LINES, 0, heights, Vec.filled<bool>(LINES, false), 800.0, 200.0)
+    let _ = list.scroll_to(ui.engine.units(500_000.0))
+    let at = list.shown()
+    assert at.anchor == 25_000 && at.count == LINES
+    assert at.end - at.first < 70
+}
