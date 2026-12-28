@@ -1,0 +1,215 @@
+/// Three-point review: HEAD, the Reviewed checkpoint and Current.
+///
+/// `git diff HEAD` compares two points, so a reviewed change that goes back to HEAD simply leaves
+/// the diff. Comparing Reviewed with Current finds it, and HEAD tells a reversion from new work.
+namespace redreel.review
+
+@derive(Copy, Eq, Show)
+pub enum Status {
+    /// Work added after the checkpoint.
+    New
+    /// Was in the reviewed version, now back to what HEAD has: absent from `git diff HEAD`.
+    Reverted
+    /// Was in the reviewed version, now replaced by something that is neither.
+    Rewritten
+    /// Left this place but still exists elsewhere.
+    Moved
+}
+
+/// One changed block between Reviewed (`r0..r1`) and Current (`c0..c1`), in 0-based lines.
+@derive(Copy)
+pub struct Hunk {
+    pub r0: u64
+    pub r1: u64
+    pub c0: u64
+    pub c1: u64
+    pub status: Status
+    /// Where a moved block went: file index in the review and 0-based line.
+    pub moved_file: u64 = 0
+    pub moved_line: u64 = 0
+}
+
+pub struct FileReview {
+    pub file: u64
+    pub reviewed: Vec<str>
+    pub current: Vec<str>
+    pub hunks: Vec<Hunk>
+}
+
+/// Lines without their terminators; a trailing newline does not add an empty line.
+pub fn lines_of(text: str) -> Vec<str> {
+    let out = text.replace("\r\n", "\n").split("\n")
+    if out.len() > 0 && out[out.len() - 1].is_empty() { out.truncate(out.len() - 1) }
+    out
+}
+
+/// Text in the form the differ sees, so its line numbers match `lines_of`.
+priv fn normal(text: str) -> Vec<u8> {
+    let t = text.replace("\r\n", "\n")
+    if !t.is_empty() && !t.ends_with("\n") { t.push("\n") }
+    std.bytes.of_str(t)
+}
+
+/// Line-level edits from `a` to `b`, covering both sides in order.
+pub fn edits(a: str, b: str) -> Vec<diff.Edit> {
+    let d = diff.Differ.new(normal(a))
+    d.update(normal(b), .Standard)
+    d.edits().to_vec()
+}
+
+/// For each line of the second text, the line of the first it was kept from.
+priv fn kept_from(es: Vec<diff.Edit>, b_lines: u64) -> Vec<Option<u64>> {
+    let out: Vec<Option<u64>> = Vec.filled<Option<u64>>(b_lines, .None)
+    for e in es {
+        if e.op is .Equal { for i in 0..e.b_len { out[e.b_start + i] = .Some(e.a_start + i) } }
+    }
+    out
+}
+
+/// How often each line occurs.
+priv fn copies(ls: Vec<str>) -> Map<str, u64> {
+    let m: Map<str, u64> = Map.new()
+    for l in ls { m.insert(l.clone(), (m.lookup(l) ?? 0) + 1) }
+    m
+}
+
+pub fn compare(file: u64, head: str, reviewed: str, current: str) -> FileReview {
+    let r_lines = lines_of(reviewed)
+    let c_lines = lines_of(current)
+    let r_from_h = kept_from(edits(head, reviewed), r_lines.len())
+    let c_from_h = kept_from(edits(head, current), c_lines.len())
+    let in_r: Set<u64> = Set.new()
+    for h in r_from_h { if h is .Some(i) { let _ = in_r.insert(i) } }
+    // Where each HEAD line that survives now sits in Current.
+    let now_at: Map<u64, u64> = Map.new()
+    for c in 0..c_from_h.len() { if c_from_h[c] is .Some(h) { now_at.insert(h, c) } }
+    let r_count = copies(r_lines)
+    let c_count = copies(c_lines)
+    let hunks: Vec<Hunk> = []
+    for b in blocks(edits(reviewed, current)) {
+        let lost = false
+        let head_lost = false
+        let moved_to: Option<u64> = .None
+        for i in b.r0..b.r1 {
+            let fewer = (c_count.lookup(r_lines[i]) ?? 0) < (r_count.lookup(r_lines[i]) ?? 0)
+            if r_from_h[i] is .Some(h) {
+                if now_at.lookup(h) is .Some(c) {
+                    // A HEAD line that survives: either the diff slid over a repeated line whose
+                    // reviewed copy is gone, or the line only changed places.
+                    if fewer { lost = true } else if moved_to.is_none() { moved_to = .Some(c) }
+                } else { head_lost = true }
+            } else { lost = true }
+        }
+        let back = false
+        let fresh = false
+        for i in b.c0..b.c1 {
+            if c_from_h[i] is .Some(h) {
+                let more = (c_count.lookup(c_lines[i]) ?? 0) > (r_count.lookup(c_lines[i]) ?? 0)
+                if !in_r.contains(h) || more { back = true } else if moved_to.is_none() { moved_to = .Some(i) }
+            } else { fresh = true }
+        }
+        let status: Status = if back || (lost && !fresh) { .Reverted } else if lost { .Rewritten }
+            else if fresh || head_lost { .New } else { .Moved }
+        hunks.push(Hunk { status, moved_file: file, moved_line: moved_to ?? 0, ..b })
+    }
+    FileReview { file, reviewed: move r_lines, current: move c_lines, hunks: move hunks }
+}
+
+/// Joins neighbouring deletes and inserts into one block.
+pub fn blocks(es: Vec<diff.Edit>) -> Vec<Hunk> {
+    let out: Vec<Hunk> = []
+    let open = false
+    for e in es {
+        if e.op is .Equal { open = false; continue }
+        if !open {
+            out.push(Hunk { r0: e.a_start, r1: e.a_start, c0: e.b_start, c1: e.b_start, status: .New })
+            open = true
+        }
+        let k = out.len() - 1
+        out[k].r1 = e.a_start + e.a_len
+        out[k].c1 = e.b_start + e.b_len
+    }
+    out
+}
+
+/// Turns Reverted and Rewritten hunks whose whole removed block reappears among lines added since
+/// the checkpoint, in any file, into Moved. Indentation may differ.
+/// ponytail: whole blocks only, first match wins; match line by line if split moves matter.
+pub fn mark_moves(mut fs: Vec<FileReview>) {
+    let found: Vec<(u64, u64, u64, u64)> = []
+    for f in 0..fs.len() {
+        for h in 0..fs[f].hunks.len() {
+            let a = fs[f].hunks[h]
+            if !(a.status is .Reverted | .Rewritten) { continue }
+            let gone = trimmed(fs[f].reviewed, a.r0, a.r1)
+            let weight: u64 = 0
+            for l in gone { weight += l.len() }
+            // Too little text to call it the same code: "}" and "return" are everywhere.
+            if weight < 20 { continue }
+            if find_block(fs, f, h, gone) is .Some(at) { found.push((f, h, at.0, at.1)) }
+        }
+    }
+    for m in found {
+        fs[m.0].hunks[m.1].status = .Moved
+        fs[m.0].hunks[m.1].moved_file = m.2
+        fs[m.0].hunks[m.1].moved_line = m.3
+    }
+}
+
+/// The non-blank lines of `ls[from..to]`, trimmed.
+priv fn trimmed(ls: Vec<str>, from: u64, to: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in from..to {
+        let t = ls[i].trim()
+        if !t.is_empty() { out.push(t) }
+    }
+    out
+}
+
+priv fn find_block(fs: Vec<FileReview>, skip_file: u64, skip_hunk: u64, gone: Vec<str>) -> Option<(u64, u64)> {
+    for f in 0..fs.len() {
+        for h in 0..fs[f].hunks.len() {
+            if f == skip_file && h == skip_hunk { continue }
+            let b = fs[f].hunks[h]
+            for start in b.c0..b.c1 {
+                if fs[f].current[start].trim() != gone[0] { continue }
+                let k: u64 = 0
+                let i = start
+                while i < b.c1 && k < gone.len() {
+                    let t = fs[f].current[i].trim()
+                    if !t.is_empty() {
+                        if t != gone[k] { break }
+                        k += 1
+                    }
+                    i += 1
+                }
+                if k == gone.len() { return .Some((fs[f].file, start)) }
+            }
+        }
+    }
+    .None
+}
+
+/// Reviews every file. An index absent from any of the three snapshots, or `.Unknown` there, is
+/// left out and counted: a guess would show reversions that never happened.
+pub fn review(heads: Vec<redreel.session.Body>, reviewed: Vec<redreel.session.Body>, current: Vec<redreel.session.Body>) -> (Vec<FileReview>, u64) {
+    let out: Vec<FileReview> = []
+    let unknown: u64 = 0
+    for i in 0..current.len() {
+        if i >= heads.len() || i >= reviewed.len() || !heads[i].known() || !reviewed[i].known() || !current[i].known() {
+            unknown += 1
+            continue
+        }
+        if reviewed[i].same(current[i]) { continue }
+        let f = compare(i, heads[i].text(), reviewed[i].text(), current[i].text())
+        if f.hunks.len() > 0 { out.push(move f) }
+    }
+    mark_moves(mut out)
+    (move out, unknown)
+}
+
+pub fn count(fs: Vec<FileReview>, s: Status) -> u64 {
+    let n: u64 = 0
+    for f in fs { for h in f.hunks { if h.status == s { n += 1 } } }
+    n
+}

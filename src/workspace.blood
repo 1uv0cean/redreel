@@ -1,0 +1,152 @@
+/// The only file system access in RedReel, and all of it is reading: the session log, HEAD through
+/// `pkg/git`, and the working tree. Nothing here writes, spawns a process or opens a socket.
+namespace redreel.workspace
+
+const MAX_FILE: u64 = 4_194_304
+const MAX_EXTRA: u64 = 200
+
+pub struct Workspace {
+    pub session: redreel.session.Session
+    /// One body per session file: at HEAD (or at session start without a repository) and on disk.
+    pub heads: Vec<redreel.session.Body>
+    pub disks: Vec<redreel.session.Body>
+    pub has_git: bool
+    /// The project folder exists here, so there is a working tree to show after the last prompt.
+    pub has_tree: bool
+}
+
+/// The files as they stood when the reviewer said "this is good".
+pub struct Checkpoint {
+    pub label: str
+    /// Timeline position it was taken at.
+    pub pos: u64
+    priv bodies: Map<str, redreel.session.Body>
+}
+
+pub fn read_disk(path: str) -> redreel.session.Body needs { std.sys.Fs } {
+    try {
+        if !std.sys.Fs.exists(path)? { return .Missing }
+        if std.sys.Fs.stat(path)?.len > MAX_FILE { return .Unknown }
+        let raw = std.sys.Fs.read(path)?
+        if diff.is_binary(raw) { return .Unknown }
+        .Text(std.text.from_utf8(raw)?)
+    } catch {
+        std.sys.IoError { .. } => .Unknown
+        std.Malformed { .. } => .Unknown
+    }
+}
+
+struct Head { repo: git.Repo, store: git.object.Store, tree: Option<git.Oid> }
+
+/// `.None` outside a repository. A repository without commits has no tree: every file is Missing.
+priv fn open_head(cwd: str) -> Option<Head> needs { std.sys.Fs } {
+    try {
+        let repo = git.open(cwd)?
+        let store = git.object.Store.open(repo)?
+        let tree: Option<git.Oid> = if git.refs.resolve_head(repo)? is .Some(id) { .Some(store.peel_to_tree(id)?) } else { .None }
+        .Some(Head { repo: move repo, store: move store, tree })
+    } catch {
+        _ => .None
+    }
+}
+
+priv fn read_head(mut h: Head, path: str) -> redreel.session.Body needs { std.sys.Fs } {
+    let root = "${h.repo.root}/"
+    if h.repo.root.is_empty() || !path.starts_with(root) { return .Unknown }
+    let .Some(tree) = h.tree else { return .Missing }
+    try {
+        let e = h.store.read_tree_path(tree, path[root.len()..path.len()])?
+        if !e.is_file() { return .Unknown }
+        let raw = h.store.read_blob(e.oid)?
+        if diff.is_binary(raw) { return .Unknown }
+        .Text(std.text.from_utf8(raw)?)
+    } catch {
+        git.Error.PathNotFound => .Missing
+        _ => .Unknown
+    }
+}
+
+/// Files that differ from HEAD on disk although no recorded edit ever touched them.
+priv fn untouched_changes(h: Head, known: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let entries: Vec<git.status.Entry> = git.status.status(h.repo, git.status.Options.default()) catch { _ => return out }
+    for e in entries {
+        let path = "${h.repo.root}/${e.path}"
+        if out.len() < MAX_EXTRA && !path.ends_with("/") && !known.contains(path) && !out.contains(path) { out.push(path) }
+    }
+    out
+}
+
+pub fn open(log: str) -> Workspace needs { std.sys.Fs } fails { std.sys.IoError } {
+    from_session(redreel.session.parse(std.sys.Fs.read(log)?))
+}
+
+pub fn from_session(move s: redreel.session.Session) -> Workspace needs { std.sys.Fs } {
+    let has_tree = !s.cwd.is_empty() && (std.sys.Fs.exists(s.cwd) ?? false)
+    let head: Option<Head> = if has_tree { open_head(s.cwd) } else { .None }
+    let heads: Vec<redreel.session.Body> = []
+    let has_git = head.is_some()
+    match move head {
+        .Some(h) => {
+            for p in untouched_changes(h, s.files) { s.add_file(p) }
+            for p in s.files { heads.push(read_head(mut h, p)) }
+        }
+        .None => ()
+    }
+    let disks = [if has_tree { read_disk(p) } else { redreel.session.Body.Unknown } for p in s.files]
+    s.resolve(heads, disks)
+    // Without a repository, or outside it, the state before the session stands in for HEAD.
+    for i in 0..s.files.len() {
+        if i >= heads.len() { heads.push(s.base(i)) }
+        else if heads[i] is .Unknown { heads[i] = s.base(i) }
+    }
+    Workspace { session: move s, heads: move heads, disks: move disks, has_git, has_tree }
+}
+
+/// Timeline positions: one per prompt, then the working tree when there is one.
+pub fn Workspace.positions(w: Workspace) -> u64 {
+    w.session.prompts.len() + (if w.has_tree { 1 } else { 0 })
+}
+
+pub fn Workspace.is_tree(w: Workspace, pos: u64) -> bool { w.has_tree && pos >= w.session.prompts.len() }
+
+pub fn Workspace.bodies(w: Workspace, pos: u64) -> Vec<redreel.session.Body> {
+    if w.is_tree(pos) { w.disks.clone() } else { w.session.bodies_at(pos) }
+}
+
+pub fn Workspace.label(w: Workspace, pos: u64) -> str {
+    if w.is_tree(pos) { "working tree" } else { "prompt ${pos + 1}" }
+}
+
+pub fn Workspace.mark(w: Workspace, pos: u64) -> Checkpoint {
+    let bodies: Map<str, redreel.session.Body> = Map.new()
+    let at = w.bodies(pos)
+    for i in 0..at.len() { bodies.insert(w.session.files[i].clone(), at[i].clone()) }
+    Checkpoint { label: w.label(pos), pos, bodies: move bodies }
+}
+
+/// The checkpoint in this workspace's file order. A file it never saw was untouched back then, so
+/// it had the content its first recorded change started from.
+pub fn Workspace.reviewed(w: Workspace, c: Checkpoint) -> Vec<redreel.session.Body> {
+    [c.bodies.lookup(w.session.files[i]) ?? w.session.base(i) for i in 0..w.session.files.len()]
+}
+
+/// The newest session log Claude Code keeps for project folder `dir`.
+pub fn newest_log(home: str, dir: str) -> Option<str> needs { std.sys.Fs } {
+    let key = std.bytes.Bytes.new()
+    for i in 0..dir.len() {
+        let c = dir.byte(i)
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        key.push_byte(if plain { c } else { '-' })
+    }
+    let folder = "${home}/.claude/projects/${key.to_str() ?? ""}"
+    let best: Option<str> = .None
+    let newest: i64 = 0
+    for e in std.sys.Fs.list(folder) ?? [] {
+        if !e.name.ends_with(".jsonl") { continue }
+        let path = "${folder}/${e.name}"
+        let at = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => continue }
+        if best.is_none() || at.modified.ns > newest { best = .Some(path); newest = at.modified.ns }
+    }
+    best
+}

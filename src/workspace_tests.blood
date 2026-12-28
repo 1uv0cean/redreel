@@ -1,0 +1,95 @@
+namespace redreel.workspace
+
+priv fn sh(dir: str, script: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let c = std.sys.command("/bin/sh")
+    std.sys.arg(mut c, "-c")
+    std.sys.arg(mut c, "cd '${dir}' && ${script}")
+    let _ = std.sys.Process.run(c)?
+}
+
+const GIT: str = "git -c user.name=t -c user.email=t@example.com"
+
+/// The demo session replayed onto a real repository whose HEAD is the state before it.
+priv fn demo_repo(dir: str) -> redreel.session.Session needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, std.Malformed } {
+    let log = std.sys.Fs.read_text("fixtures/demo-session.jsonl")?.replace("/demo/shop", dir)
+    let s = redreel.session.load(log)
+    sh(dir, "git init -q && mkdir -p src/api")?
+    for i in 0..s.files.len() {
+        if s.base(i) is .Text(t) { std.sys.write_text(s.files[i], t)? }
+    }
+    std.sys.write_text("${dir}/config.json", "{}\n")?
+    sh(dir, "git add -A && ${GIT} commit -qm base")?
+    for i in 0..s.files.len() {
+        if s.body_at(i, 99) is .Text(t) { std.sys.write_text(s.files[i], t)? }
+    }
+    redreel.session.parse(log)
+}
+
+test "HEAD, checkpoint and disk of a real repository expose the silent reversion" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("redreel")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = std.path.resolve(t.path())?
+        let w = from_session(demo_repo(dir)?)
+        assert w.has_git && w.has_tree && w.positions() == 6
+        let user = w.session.files.find_index({ f => f.ends_with("user.ts") }) ?? 99
+        // `git diff HEAD` is blind here: disk and HEAD agree on user.ts.
+        assert w.heads[user].same(w.disks[user])
+        let mark = w.mark(2)
+        assert mark.label == "prompt 3"
+        let (fs, unknown) = redreel.review.review(w.heads, w.reviewed(mark), w.bodies(5))
+        assert unknown == 0
+        let hit = false
+        for f in fs { if f.file == user { hit = f.hunks.len() == 1 && f.hunks[0].status == redreel.review.Status.Reverted } }
+        assert hit
+    }
+}
+
+test "a shell edit to a file the session never touched still shows up in the working tree" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("redreel")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = std.path.resolve(t.path())?
+        let s = demo_repo(dir)?
+        std.sys.write_text("${dir}/config.json", "{\"a\":1}\n")?
+        let w = from_session(move s)
+        let at = w.session.files.find_index({ f => f.ends_with("config.json") }) ?? 99
+        assert w.heads[at] == redreel.session.Body.Text("{}\n")
+        assert w.disks[at] == redreel.session.Body.Text("{\"a\":1}\n")
+        assert w.session.body_at(at, 0) is .Unknown
+    }
+}
+
+test "a checkpoint survives a reload and covers files it had not seen" {
+    provide { std.sys.Host } {
+        let log = std.sys.Fs.read_text("fixtures/demo-session.jsonl")?
+        let lines = log.lines()
+        let early = from_session(redreel.session.parse(std.text.join(lines.slice(0, 7), "\n")))
+        let late = from_session(redreel.session.parse(log))
+        assert !late.has_tree && late.positions() == 5
+        let then = late.reviewed(early.mark(1))
+        assert then.len() == late.session.files.len()
+        for b in then { assert b.known() }
+    }
+}
+
+test "without a repository the session start stands in for HEAD" {
+    provide { std.sys.Host } {
+        let w = open("fixtures/demo-session.jsonl")?
+        assert !w.has_git
+        for i in 0..w.heads.len() { assert w.heads[i] == w.session.base(i) }
+    }
+}
+
+test "the newest log of a project folder is found by its encoded name" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("redreel")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let folder = "${t.path()}/.claude/projects/-w-my-app"
+        std.sys.Fs.make_dir_all(folder)?
+        assert newest_log(t.path(), "/w/my.app") is .None
+        std.sys.write_text("${folder}/a.jsonl", "")?
+        std.sys.write_text("${folder}/notes.txt", "")?
+        assert newest_log(t.path(), "/w/my.app") is .Some(p) && p.ends_with("a.jsonl")
+    }
+}

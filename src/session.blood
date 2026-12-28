@@ -180,6 +180,9 @@ priv fn file_index(mut s: Session, path: str) -> u64 {
     i
 }
 
+/// Tracks a file no recorded edit mentions.
+pub fn Session.add_file(mut s: Session, path: str) { let _ = file_index(mut s, path) }
+
 /// Applies hunks with exact context through `diff.apply_unified`; `.None` when they do not fit.
 pub fn apply_hunks(text: str, hunks: Vec<Hunk>, reverse: bool) -> Option<str> {
     if hunks.len() == 0 { return .Some(text.clone()) }
@@ -306,6 +309,9 @@ pub fn Session.body_at(s: Session, file: u64, p: u64) -> Body {
     if first is .Some(i) { return s.changes[i].before.clone() }
     .Unknown
 }
+
+/// Every file as it stood once prompt `p` had finished.
+pub fn Session.bodies_at(s: Session, p: u64) -> Vec<Body> { [s.body_at(f, p) for f in 0..s.files.len()] }
 
 /// The file before the session's first change to it.
 pub fn Session.base(s: Session, file: u64) -> Body {

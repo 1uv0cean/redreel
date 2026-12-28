@@ -1,0 +1,93 @@
+namespace redreel.review
+
+const HEAD: str = "import http\n\nload(id) {\n  res = http.get(id)\n  body = res.json()\n  return body\n}\n"
+const REVIEWED: str = "import http\n\nload(id) {\n  res = http.get(id)\n  if (!res.ok) {\n    throw Error(res.status)\n  }\n  body = res.json()\n  return body\n}\n"
+
+priv fn statuses(head: str, reviewed: str, current: str) -> str {
+    let f = compare(0, head, reviewed, current)
+    std.text.join([std.text.show(h.status).replace("Status.", "") for h in f.hunks], ",")
+}
+
+test "three reviewed error-handling lines that went back to HEAD are one Reverted hunk" {
+    let f = compare(0, HEAD, REVIEWED, HEAD)
+    assert f.hunks.len() == 1
+    let h = f.hunks[0]
+    assert h.status == Status.Reverted && h.r1 - h.r0 == 3 && h.c0 == h.c1
+    assert f.reviewed[h.r0].trim() == "if (!res.ok) {"
+    // The point of the tool: the two-point diff has nothing to show.
+    assert blocks(edits(HEAD, HEAD)).len() == 0
+}
+
+test "a reversion is found next to unrelated new work in the same file" {
+    let current = HEAD.replace("import http\n", "import http\nimport log\n")
+    assert statuses(HEAD, REVIEWED, current) == "New,Reverted"
+}
+
+test "restoring a line the reviewed version had removed or replaced is a reversion" {
+    assert statuses("a\nold\nb\n", "a\nb\n", "a\nold\nb\n") == "Reverted"
+    assert statuses("a\nold\nb\n", "a\nnew\nb\n", "a\nold\nb\n") == "Reverted"
+}
+
+test "replacing reviewed lines with something else is Rewritten, and untouched HEAD lines are New" {
+    assert statuses("a\nold\nb\n", "a\nnew\nb\n", "a\nother\nb\n") == "Rewritten"
+    assert statuses("a\nb\nc\n", "a\nb\nc\n", "a\nX\nc\n") == "New"
+    assert statuses("a\nb\nc\n", "a\nb\nc\n", "a\nc\n") == "New"
+    assert statuses(HEAD, REVIEWED, REVIEWED) == ""
+}
+
+test "a reviewed new file that disappears is a reversion" {
+    assert statuses("", "x\ny\n", "") == "Reverted"
+}
+
+test "a block that moved is Moved, within a file and across files" {
+    let block = "export function price(n) {\n  return fmt.format(n)\n}\n"
+    let one: Vec<FileReview> = [compare(0, "a\nb\nc\n", "a\n${block}b\nc\n", "a\nb\nc\n${block}")]
+    mark_moves(mut one)
+    assert count(one, .Moved) == one[0].hunks.len() && count(one, .Reverted) == 0
+    let two: Vec<FileReview> = [compare(0, "a\n", "a\n${block}", "a\n"), compare(1, "", "", block)]
+    mark_moves(mut two)
+    assert two[0].hunks[0].status == Status.Moved && two[0].hunks[0].moved_file == 1
+}
+
+test "a lone brace elsewhere does not make a deletion a move" {
+    let fs: Vec<FileReview> = [compare(0, "a\n", "a\n}\n", "a\n"), compare(1, "", "", "}\n")]
+    mark_moves(mut fs)
+    assert fs[0].hunks[0].status == Status.Reverted
+}
+
+test "going back to HEAD is never New or Rewritten, whatever was reviewed" (seed: u64, mut t: std.Tape) {
+    let words = ["a", "b", "}", "", "x"]
+    let head = ""
+    let reviewed = ""
+    for _ in 0..t.pick(9) { head.push("${words[t.pick(5)]}\n") }
+    for _ in 0..t.pick(9) { reviewed.push("${words[t.pick(5)]}\n") }
+    let f = compare(0, head, reviewed, head)
+    for h in f.hunks { assert h.status is .Reverted | .Moved }
+    assert (f.hunks.len() == 0) == (head == reviewed)
+}
+
+test "with nothing reviewed beyond HEAD there is nothing to revert" (seed: u64, mut t: std.Tape) {
+    let words = ["a", "b", "}", "", "x"]
+    let head = ""
+    let current = ""
+    for _ in 0..t.pick(9) { head.push("${words[t.pick(5)]}\n") }
+    for _ in 0..t.pick(9) { current.push("${words[t.pick(5)]}\n") }
+    for h in compare(0, head, head, current).hunks { assert h.status == Status.New }
+}
+
+test "the demo session: prompt 4 reverts what prompt 2 added, prompt 5 moves code" {
+    provide { std.sys.Host } {
+        let s = redreel.session.load(std.sys.Fs.read("fixtures/demo-session.jsonl")?)
+        let heads = [s.base(f) for f in 0..s.files.len()]
+        let (four, unknown) = review(heads, s.bodies_at(2), s.bodies_at(3))
+        assert unknown == 0 && count(four, .Reverted) == 1 && count(four, .New) == 1
+        let (five, _) = review(heads, s.bodies_at(2), s.bodies_at(4))
+        assert count(five, .Reverted) == 1 && count(five, .Moved) == 1
+    }
+}
+
+test "unknown contents are counted, never reported as reverted" {
+    let t = redreel.session.Body.Text("a\n")
+    let (fs, unknown) = review([t.clone()], [redreel.session.Body.Unknown], [t.clone()])
+    assert fs.len() == 0 && unknown == 1
+}
