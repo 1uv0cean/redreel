@@ -10,6 +10,11 @@ pub struct Workspace {
     /// One body per session file: at HEAD (or at session start without a repository) and on disk.
     pub heads: Vec<redreel.session.Body>
     pub disks: Vec<redreel.session.Body>
+    /// The files before the session: what a reversion goes back to. HEAD will not do, because it
+    /// moves on: once later work is committed, everything reviewed before it would look reverted.
+    pub starts: Vec<redreel.session.Body>
+    /// How many of the files the log itself mentions. The rest come from Git status.
+    pub logged: u64
     pub has_git: bool
     /// The project folder exists here, so there is a working tree to show after the last prompt.
     pub has_tree: bool
@@ -64,10 +69,25 @@ priv fn logged_root(cwd: str) -> Option<str> needs { std.sys.Fs } {
     .None
 }
 
-priv fn read_head(mut h: Head, path: str) -> redreel.session.Body needs { std.sys.Fs } {
+const MAX_COMMITS: u64 = 20_000
+
+/// The tree of the newest commit on this branch that is not younger than `time` (Unix seconds).
+/// `.None` when the branch began later.
+priv fn tree_at(mut h: Head, time: i64) -> Option<git.Oid> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let .Some(id) = git.refs.resolve_head(h.repo)? else { return .None }
+    let (_, c) = h.store.peel_to_commit(id)?
+    for _ in 0..MAX_COMMITS {
+        if c.committer.timestamp <= time { return .Some(c.tree) }
+        if c.parents.len() == 0 { return .None }
+        c = h.store.read_commit(c.parents[0])?
+    }
+    .None
+}
+
+priv fn read_head(mut h: Head, tree_id: Option<git.Oid>, path: str) -> redreel.session.Body needs { std.sys.Fs } {
     let root = "${h.root}/"
     if h.root.is_empty() || !path.starts_with(root) { return .Unknown }
-    let .Some(tree) = h.tree else { return .Missing }
+    let .Some(tree) = tree_id else { return .Missing }
     try {
         let e = h.store.read_tree_path(tree, path[root.len()..path.len()])?
         if !e.is_file() { return .Unknown }
@@ -97,11 +117,110 @@ pub fn local_clock(time: str) -> str needs { std.sys.Clock } {
 }
 
 pub fn open(log: str) -> Workspace needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    from_session(redreel.session.parse(std.sys.Fs.read(log)?))
+    Source.open(log)?.workspace()
+}
+
+/// A log and how much of it has been read, so a growing session costs only its new lines.
+pub struct Source {
+    pub log: str
+    priv at: u64 = 0
+    priv main: redreel.session.Session
+    priv agents: Vec<redreel.session.Subagent> = []
+    /// The path and read length of each agent's log, in the order of `agents`.
+    priv files: Vec<(str, u64)> = []
+}
+
+pub fn Source.open(log: str) -> Source needs { std.sys.Fs } fails { std.sys.IoError } {
+    let s = Source { log: log.clone(), main: redreel.session.Session.new() }
+    let _ = s.read_main()?
+    s.read_agents()
+    s
+}
+
+/// Reads what was added since the last look. True when there was something.
+pub fn Source.refresh(mut s: Source) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let main = s.read_main()?
+    s.read_agents() || main
+}
+
+pub fn Source.workspace(s: Source) -> Workspace needs { std.sys.Fs, std.sys.Clock } {
+    let all = s.main.clone()
+    all.join(s.agents)
+    from_session(move all)
+}
+
+priv fn Source.read_main(mut s: Source) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let len = std.sys.Fs.stat(s.log)?.len
+    if len == s.at { return false }
+    // Logs only grow. A shorter one is another file under the same name.
+    if len < s.at { s.main = redreel.session.Session.new(); s.at = 0; s.agents = []; s.files = [] }
+    let from = s.at
+    let buf = std.bytes.Bytes.new()
+    while next_lines(s.log, mut s.at, mut buf)? { s.main.append(buf) }
+    s.at > from
+}
+
+priv fn Source.read_agents(mut s: Source) -> bool needs { std.sys.Fs } {
+    let any = false
+    for path in subagent_logs(s.log) {
+        let k = s.files.find_index({ f => f.0 == path }) ?? s.files.len()
+        if k == s.files.len() { s.files.push((path.clone(), 0)); s.agents.push(redreel.session.Subagent.new()) }
+        let at = s.files[k].1
+        let len = try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => continue }
+        if len <= at { continue }
+        let buf = std.bytes.Bytes.new()
+        while next_lines(path, mut at, mut buf) catch { std.sys.IoError { .. } => false } { s.agents[k].append(buf); any = true }
+        s.files[k].1 = at
+    }
+    any
+}
+
+const CHUNK: u64 = 8_388_608
+
+/// Fills `buf` with the next whole lines from `at` and moves `at` past them; false at the end. A
+/// last line without a newline counts once it is complete JSON: until then it is still being written.
+priv fn next_lines(path: str, mut at: u64, mut buf: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    let want = CHUNK
+    let found = try {
+        loop {
+            buf.clear()
+            while buf.len() < want { if std.sys.Fs.read_at(fd, at + buf.len(), want - buf.len(), mut buf)? == 0 { break } }
+            let ended = buf.len() < want
+            if std.bytes.rfind_byte(buf, '\n') is .Some(i) { buf.truncate(i + 1); break true }
+            if ended { break buf.len() > 0 && whole_json(buf) }
+            // One line longer than the chunk.
+            want *= 2
+        }
+    }
+    std.sys.Fs.close(move fd)?
+    let some = move found?
+    if some { at += buf.len() }
+    some
+}
+
+priv fn whole_json(line: [u8]) -> bool {
+    let c = std.json.Cursor.new(line)
+    try { c.skip_value()?; true } catch { std.json.Bad { .. } => false }
+}
+
+/// The logs of the agents a session started: in `subagents` beside it, or one folder per workflow.
+pub fn subagent_logs(log: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if !log.ends_with(".jsonl") { return out }
+    let folders: Vec<str> = ["${log[0..log.len() - 6]}/subagents"]
+    for e in std.sys.Fs.list("${folders[0]}/workflows") ?? [] { folders.push("${folders[0]}/workflows/${e.name}") }
+    for d in folders {
+        for e in std.sys.Fs.list(d) ?? [] {
+            if e.name.starts_with("agent-") && e.name.ends_with(".jsonl") { out.push("${d}/${e.name}") }
+        }
+    }
+    out
 }
 
 pub fn from_session(move s: redreel.session.Session) -> Workspace needs { std.sys.Fs, std.sys.Clock } {
     for i in 0..s.prompts.len() { s.prompts[i].clock = local_clock(s.prompts[i].time) }
+    let logged = s.files.len()
     let has_tree = !s.cwd.is_empty() && (std.sys.Fs.exists(s.cwd) ?? false)
     let head_note = ""
     let head: Option<Head> = .None
@@ -112,17 +231,28 @@ pub fn from_session(move s: redreel.session.Session) -> Workspace needs { std.sy
         }
     }
     let heads: Vec<redreel.session.Body> = []
+    let starts: Vec<redreel.session.Body> = []
     let has_git = head.is_some()
     match move head {
         .Some(h) => {
             let more = untouched_changes(h, s.files) catch { _ => { head_note = "Git status unreadable, only recorded files shown"; [] } }
             for p in more { s.add_file(p) }
-            for p in s.files { heads.push(read_head(mut h, p)) }
+            let tree = h.tree
+            for p in s.files { heads.push(read_head(mut h, tree, p)) }
+            let began: Option<i64> = if s.prompts.len() > 0 { try { .Some(std.time.parse_rfc3339(s.prompts[0].time)?.ns / 1_000_000_000) } catch { _ => .None } } else { .None }
+            // An unreadable or shallow history leaves HEAD as the best guess.
+            let first = if began is .Some(t) { tree_at(mut h, t) catch { _ => tree } } else { tree }
+            for i in 0..s.files.len() { starts.push(if first == tree { heads[i].clone() } else { read_head(mut h, first, s.files[i]) }) }
         }
         .None => ()
     }
     let disks = [if has_tree { read_disk(p) } else { redreel.session.Body.Unknown } for p in s.files]
-    s.resolve(heads, disks)
+    s.resolve(starts, disks)
+    // What the log proves beats what was committed: work can be uncommitted when a session starts.
+    for i in 0..s.files.len() {
+        let known = s.base(i)
+        if i >= starts.len() { starts.push(known.clone()) } else if known.known() { starts[i] = known.clone() }
+    }
     // Without a repository, or outside it, the state before the session stands in for HEAD.
     let gaps: u64 = 0
     for i in 0..s.files.len() {
@@ -130,7 +260,7 @@ pub fn from_session(move s: redreel.session.Session) -> Workspace needs { std.sy
         else if heads[i] is .Unknown { heads[i] = s.base(i); gaps += 1 }
     }
     if gaps > 0 { head_note = "${gaps} not readable at HEAD, using the session start" }
-    Workspace { session: move s, heads: move heads, disks: move disks, has_git, has_tree, head_note }
+    Workspace { session: move s, heads: move heads, disks: move disks, starts: move starts, logged, has_git, has_tree, head_note }
 }
 
 /// Timeline positions: one per prompt, then the working tree when there is one.
@@ -218,6 +348,7 @@ pub fn logs_beside(log: str) -> Vec<LogRef> needs { std.sys.Fs, std.sys.Clock } 
 /// The first prompt near the start of a log. Logs can be huge, so only the start is read.
 priv fn title_of(path: str) -> str needs { std.sys.Fs } {
     let head = std.bytes.Bytes.new()
+    // The last line is usually cut off here, which `parse` skips.
     try {
         let fd = std.sys.Fs.open(path, .Read)?
         let got = try std.sys.Fs.read_at(fd, 0, HEAD_BYTES, mut head)

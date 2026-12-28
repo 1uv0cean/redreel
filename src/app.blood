@@ -35,6 +35,8 @@ pub enum Msg {
     NextReverted
     Undo
     Reload
+    /// Time to look for new log lines. The host loop does the reading.
+    Poll
     ToggleSessions
     OpenSession { ix: u64 }
 }
@@ -53,7 +55,9 @@ pub struct State {
     pub checkpoint: Option<redreel.workspace.Checkpoint> = .None
     pub ticks: Vec<Tick> = []
     pub diff: redreel.diffview.Diff
+    /// Files that cannot be compared with the checkpoint, and changed files the log never mentions.
     pub unknown: u64 = 0
+    pub outside: u64 = 0
     /// Compares with the checkpoint. Starts over when the checkpoint or the files change.
     priv tracker: redreel.review.Tracker
     pub notes: Vec<redreel.export.Note> = []
@@ -73,6 +77,8 @@ pub struct State {
     /// Work for the host loop after an update.
     pub clipboard: Option<str> = .None
     pub reload: bool = false
+    /// The pause before the next look at the log.
+    pub poll_ms: i64 = 1000
     /// The checkpoint or the notes changed and need saving; `marked` when the checkpoint did.
     pub dirty: bool = false
     pub marked: bool = false
@@ -94,17 +100,31 @@ pub fn State.new(move w: redreel.workspace.Workspace) -> State {
     s
 }
 
-/// Swaps in a freshly read workspace. The checkpoint and notes stay: that is what they are for.
+/// Swaps in a freshly read workspace. This happens by itself while an agent works, so it must not
+/// disturb: the checkpoint, notes, prompt, scroll position, selection and open note all stay.
 pub fn State.replace(mut s: State, move w: redreel.workspace.Workspace) {
+    let tree = s.w.is_tree(s.pos)
     let at_end = s.pos + 1 >= s.w.positions()
+    let pos = s.pos
     s.w = move w
     let n = s.w.positions()
     s.ticks = ticks_of(s.w)
-    if at_end || s.pos >= n { s.pos = if n > 0 { n - 1 } else { 0 } }
+    // The working tree stays last. Without one, the newest prompt is followed until someone reads on.
+    if s.pos >= n || (at_end && (tree || (!s.w.has_tree && s.offset == 0.0 && s.draft.is_none()))) { s.pos = if n > 0 { n - 1 } else { 0 } }
     s.settle_checkpoint()
     s.mark_reversions()
+    let at = s.looking_at()
+    let (offset, hx, hunk, sel, anchor) = (s.offset, s.hx, s.hunk, s.sel, s.anchor)
+    let (rows, paths) = (s.diff.rows.len(), s.diff.paths.clone())
     s.rebuild()
-    s.toast = "Reloaded: ${s.w.session.prompts.len()} prompts"
+    if s.diff.rows.len() == rows && s.diff.paths == paths {
+        s.offset = offset
+        s.hx = hx
+        s.hunk = hunk
+        s.sel = sel
+        s.anchor = anchor
+    } else if (s.pos == pos || tree) && offset > 0.0 && at is .Some((path, line)) { s.look_at(path, line) }
+    if s.pos != pos { s.keep_side_visible() }
 }
 
 priv fn State.settle_checkpoint(mut s: State) {
@@ -149,7 +169,7 @@ priv fn State.mark_reversions(mut s: State) {
     let before: u64 = 0
     for p in from..s.ticks.len() {
         if s.ticks[p].added + s.ticks[p].removed == 0 { continue }
-        s.tracker.follow(s.w.heads, then, s.w.bodies(p))
+        s.tracker.follow(s.w.starts, then, s.w.bodies(p))
         let now = s.tracker.reverted()
         // Flag the prompt that caused it, not every later one that still lacks the lines.
         s.ticks[p].reverted = if now > before { now - before } else { 0 }
@@ -169,6 +189,7 @@ pub fn State.side_names(s: State) -> (str, str) {
 
 priv fn State.rebuild(mut s: State) {
     s.unknown = 0
+    s.outside = 0
     let sections: Vec<redreel.diffview.Section> = []
     if s.w.positions() > 0 {
         match s.mode {
@@ -177,9 +198,9 @@ priv fn State.rebuild(mut s: State) {
             .Review => {
                 // Before the checkpoint there is nothing to compare, and nothing may be selected or copied.
                 if s.checkpoint is .Some(c) && s.pos >= c.pos {
-                    s.tracker.follow(s.w.heads, s.w.reviewed(c), s.w.bodies(s.pos))
+                    s.tracker.follow(s.w.starts, s.w.reviewed(c), s.w.bodies(s.pos))
                     sections = redreel.diffview.review_sections(s.w, s.tracker.files())
-                    s.unknown = s.tracker.unknown
+                    for f in s.tracker.unknown { if f < s.w.logged { s.unknown += 1 } else { s.outside += 1 } }
                 }
             }
         }
@@ -288,6 +309,12 @@ priv fn State.close_empty_draft(mut s: State) {
     if empty { s.draft = .None }
 }
 
+/// What was reverted went back to what HEAD has too, so a plain Git diff is blind to it.
+priv fn State.hidden_from_git(s: State, section: u64) -> bool {
+    let f = s.diff.file(section)
+    s.w.has_git && f < s.w.heads.len() && s.w.heads[f].same(s.w.starts[f])
+}
+
 pub fn State.is_reverted(s: State, hunk: u64) -> bool { s.diff.hunks[hunk].status is .Some(t) && t is .Reverted }
 
 /// The next reverted hunk here, or the first one after the last; other prompts when there is none.
@@ -390,7 +417,7 @@ priv fn State.note_on(s: State, a: u64, b: u64) -> Option<redreel.export.Note> {
     if a >= s.diff.rows.len() { return .None }
     let section = s.diff.rows[a].section
     let (old_name, new_name) = s.side_names()
-    let n = redreel.export.Note { path: s.diff.paths[section].clone(), old_name, new_name, lines: [], git: s.w.has_git }
+    let n = redreel.export.Note { path: s.diff.paths[section].clone(), old_name, new_name, lines: [], git: s.mode is .Review && s.hidden_from_git(section) }
     for r in a..b + 1 {
         let row = s.diff.rows[r]
         if row.section != section { break }
@@ -421,7 +448,7 @@ priv fn State.note_on(s: State, a: u64, b: u64) -> Option<redreel.export.Note> {
 pub fn composer_id() -> ui.Id { ui.key("root").child("body").child("main").child("composer").child("note") }
 
 pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
-    let quiet = msg is .Scroll { .. } | .SideScroll { .. } | .NoteText { .. }
+    let quiet = msg is .Scroll { .. } | .SideScroll { .. } | .NoteText { .. } | .Poll
     if !quiet { s.toast = "" }
     match move msg {
         .Goto { pos } => {
@@ -537,6 +564,7 @@ pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
         .NextReverted => { s.next_reverted() }
         .Undo => { s.undo_last() }
         .Reload => { s.reload = true }
+        .Poll => { cmds.after(std.time.millis(s.poll_ms), .Poll) }
         .ToggleSessions => { s.picking = !s.picking; s.logs_offset = 0.0 }
         .OpenSession { ix } => {
             s.close_empty_draft()
@@ -758,6 +786,7 @@ priv fn toolbar(s: State, mut v: ui.View<Msg>) {
         }
         if !s.w.head_note.is_empty() { ui.kit.badge(mut v, "head", s.w.head_note, .Warn, .Dark) }
         if s.unknown > 0 { ui.kit.badge(mut v, "unk", "${s.unknown} files not comparable", .Warn, .Dark) }
+        if s.outside > 0 { ui.kit.badge(mut v, "out", "${s.outside} changed outside this session", .Neutral, .Dark) }
     }
 }
 
@@ -834,7 +863,7 @@ priv fn diff_row(s: State, mut v: ui.View<Msg>, i: u64, adv: f32, width: f32) {
                 }
                 v.text("where", s.diff.labels[r.at], text_style(mut v, 12.0, ui.FACE_REGULAR, MUTED))
                 if status is .Some(t) && t is .Reverted {
-                    v.text("why", if s.w.has_git { "back to HEAD, so git diff HEAD does not show it" } else { "back to how the session started" }, text_style(mut v, 12.0, ui.FACE_REGULAR, MUTED))
+                    v.text("why", if s.hidden_from_git(r.section) { "back to HEAD, so git diff HEAD does not show it" } else { "back to how the session started" }, text_style(mut v, 12.0, ui.FACE_REGULAR, MUTED))
                 }
             }
         }

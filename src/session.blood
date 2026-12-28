@@ -65,30 +65,141 @@ pub fn Body.same(a: Body, b: Body) -> bool {
     }
 }
 
+pub fn Session.new() -> Session { Session { cwd: "", prompts: [], files: [], changes: [], skipped: 0, seen: [], file_ix: [], prompt_ix: [] } }
+
 pub fn parse(bytes: [u8]) -> Session {
-    let s = Session { cwd: "", prompts: [], files: [], changes: [], skipped: 0, seen: [], file_ix: [], prompt_ix: [] }
+    let s = Session.new()
+    s.append(bytes)
+    s
+}
+
+/// Reads more whole lines of the log this session came from. Call before `resolve`.
+pub fn Session.append(mut s: Session, bytes: [u8]) {
     let at: u64 = 0
     while at < bytes.len() {
-        let end = at
-        while end < bytes.len() && bytes[end] != '\n' { end += 1 }
+        let end = std.bytes.find_byte(bytes, at, bytes.len(), '\n')
         if end > at {
             try { record(mut s, bytes[at..end])? } catch { std.json.Bad { .. } => { s.skipped += 1 } }
         }
         at = end + 1
     }
-    s
+}
+
+/// An edit a subagent asked for: waiting in `asked`, then done under a prompt of the main log.
+priv struct Request { prompt: str = "", time: str = "", path: str, write: bool, content: str, old: str, new: str, all: bool }
+
+/// The log of one agent the session started. It keeps the request of each edit but mostly no
+/// patch, so an edit is the request once it succeeded.
+pub struct Subagent { priv asked: Map<str, Request>, priv done: Vec<Request> }
+
+pub fn Subagent.new() -> Subagent { Subagent { asked: [], done: [] } }
+
+pub fn Subagent.append(mut a: Subagent, bytes: [u8]) {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = std.bytes.find_byte(bytes, at, bytes.len(), '\n')
+        // A line that is not JSON is no edit; the main log is where broken lines are counted.
+        if end > at { try { a.record(bytes[at..end])? } catch { std.json.Bad { .. } => () } }
+        at = end + 1
+    }
+}
+
+priv fn Subagent.record(mut a: Subagent, line: [u8]) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(line)
+    let kind = c.str_or("type", "")?
+    if kind != "assistant" && kind != "user" { return }
+    let .Some(m) = c.opt_field("message")? else { return }
+    let .Some(list) = m.opt_field("content")? else { return }
+    if !(list.kind()? is .Array) { return }
+    while list.next_elem()? is .Some(e) {
+        let t = e.str_or("type", "")?
+        if kind == "assistant" && t == "tool_use" {
+            let name = e.str_or("name", "")?
+            if name != "Edit" && name != "Write" { continue }
+            let .Some(i) = e.opt_field("input")? else { continue }
+            a.asked.insert(e.str_or("id", "")?, Request {
+                path: i.str_or("file_path", "")?, write: name == "Write", content: i.str_or("content", "")?
+                old: i.str_or("old_string", "")?, new: i.str_or("new_string", "")?, all: i.bool_or("replace_all", false)?
+            })
+        }
+        if kind == "user" && t == "tool_result" {
+            let .Some(r) = a.asked.remove(e.str_or("tool_use_id", "")?) else { continue }
+            if e.bool_or("is_error", false)? || r.path.is_empty() { continue }
+            a.done.push(Request { prompt: c.str_or("promptId", "")?, time: c.str_or("timestamp", "")?, ..r })
+        }
+    }
+}
+
+/// Adds the edits of the session's subagents to its changes. Call before `resolve`.
+pub fn Session.join(mut s: Session, agents: Vec<Subagent>) {
+    let more: Vec<Change> = []
+    for a in agents {
+        for r in a.done {
+            // Without its prompt there is no place for it on the timeline.
+            let .Some(p) = s.prompt_ix.lookup(r.prompt) else { continue }
+            more.push(Change {
+                prompt: p
+                file: file_index(mut s, r.path)
+                kind: if r.write { .Write } else { .Edit }
+                time: r.time.clone()
+                before: .Unknown
+                after: if r.write { .Text(r.content.clone()) } else { .Unknown }
+                hunks: []
+                old_string: r.old.clone()
+                new_string: r.new.clone()
+                replace_all: r.all
+            })
+        }
+    }
+    if more.len() == 0 { return }
+    // ISO times compare as text. Agents run side by side, so their edits interleave.
+    more.sort_by({ a, b => a.time.cmp(b.time) })
+    let out: Vec<Change> = []
+    let k: u64 = 0
+    for c in std.mem.take(mut s.changes) {
+        while k < more.len() && more[k].time < c.time { out.push(more[k].clone()); k += 1 }
+        out.push(c.clone())
+    }
+    while k < more.len() { out.push(more[k].clone()); k += 1 }
+    s.changes = move out
+}
+
+/// The hunks to show when the contents are unknown. A request without a patch has no line numbers.
+pub fn Change.shown_hunks(c: Change) -> Vec<Hunk> {
+    if c.hunks.len() > 0 { return c.hunks.clone() }
+    let lines: Vec<str> = []
+    if !c.old_string.is_empty() { for l in c.old_string.split("\n") { lines.push("-${l}") } }
+    let now = if c.after is .Text(t) { t.clone() } else { c.new_string.clone() }
+    if !now.is_empty() { for l in now.split("\n") { lines.push("+${l}") } }
+    if lines.len() == 0 { return [] }
+    [Hunk { old_start: 0, old_lines: 0, new_start: 0, new_lines: 0, lines }]
 }
 
 priv fn record(mut s: Session, line: [u8]) fails { std.json.Bad } {
+    // Lines can be many megabytes, so this passes over the fields once instead of once per field.
     let c = std.json.Cursor.new(line)
-    if c.str_or("type", "")? != "user" { return }
-    if s.cwd.is_empty() { s.cwd = c.str_or("cwd", "")? }
-    let id = c.str_or("promptId", "")?
-    let time = c.str_or("timestamp", "")?
+    let (id, time, cwd) = ("", "", "")
+    let user = false
+    let hidden = false
+    let result: Option<std.json.Cursor> = .None
+    let message: Option<std.json.Cursor> = .None
+    while c.next_field()? is .Some(f) {
+        let key = std.text.from_utf8_slice(f.key_raw) ?? ""
+        if key == "type" {
+            if f.value.as_str()? != "user" { return }
+            user = true
+        }
+        else if key == "cwd" { cwd = text_or_none(f.value)? }
+        else if key == "promptId" { id = text_or_none(f.value)? }
+        else if key == "timestamp" { time = text_or_none(f.value)? }
+        else if key == "toolUseResult" { if !(f.value.kind()? is .Null) { result = .Some(f.value) } }
+        else if key == "message" { message = .Some(f.value) }
+        else if key == "isMeta" || key == "isCompactSummary" || key == "isVisibleInTranscriptOnly" { if f.value.kind()? is .Bool { hidden = hidden || f.value.as_bool()? } }
+    }
+    if !user { return }
+    if s.cwd.is_empty() { s.cwd = cwd }
     if id.is_empty() { return }
-    let result = c.opt_field("toolUseResult")?
-    let hidden = c.bool_or("isMeta", false)? || c.bool_or("isCompactSummary", false)? || c.bool_or("isVisibleInTranscriptOnly", false)?
-    let text = if hidden || result.is_some() { "" } else { prompt_text(c)? }
+    let text = if hidden || result.is_some() { "" } else if message is .Some(m) { prompt_text(m)? } else { "" }
     let p = prompt_index(mut s, id, time)
     if s.prompts[p].text.is_empty() && !text.is_empty() { s.prompts[p].text = text }
     let .Some(r) = result else { return }
@@ -119,9 +230,10 @@ priv fn record(mut s: Session, line: [u8]) fails { std.json.Bad } {
     s.changes.push(move change)
 }
 
+priv fn text_or_none(c: std.json.Cursor) -> str fails { std.json.Bad } { if c.kind()? is .Str { c.as_str()? } else { "" } }
+
 /// Text a person typed, or "" for tool plumbing.
-priv fn prompt_text(c: std.json.Cursor) -> str fails { std.json.Bad } {
-    let .Some(m) = c.opt_field("message")? else { return "" }
+priv fn prompt_text(m: std.json.Cursor) -> str fails { std.json.Bad } {
     let .Some(content) = m.opt_field("content")? else { return "" }
     let raw = ""
     if content.kind()? is .Str { raw = content.as_str()? } else if content.kind()? is .Array {
@@ -270,7 +382,7 @@ pub fn Session.resolve(mut s: Session, heads: Vec<Body>, disks: Vec<Body>) {
         i -= 1
         let f = s.changes[i].file
         if f < next.len() {
-            if !s.changes[i].after.known() && next[f] is .Text(t) {
+            if !s.changes[i].after.known() && s.changes[i].hunks.len() > 0 && next[f] is .Text(t) {
                 if apply_hunks(t, s.changes[i].hunks, true) is .Some(b) {
                     s.changes[i].after = .Text(t.clone())
                     s.changes[i].before = .Text(b)

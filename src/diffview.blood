@@ -27,6 +27,8 @@ pub struct HunkRef { pub header: u64, pub first: u64, pub last: u64, pub status:
 
 pub struct Section {
     pub path: str
+    /// The session file, for sections of a review.
+    pub file: u64 = 0
     /// Extra words for the file header, such as why there is no recorded edit.
     pub tag: str = ""
     pub old: Vec<str> = []
@@ -51,6 +53,9 @@ pub struct Diff {
 }
 
 pub fn Diff.empty() -> Diff { Diff { rows: [], hunks: [], paths: [], tags: [], labels: [], code: [], from: [] } }
+
+/// The session file of a review row.
+pub fn Diff.file(d: Diff, section: u64) -> u64 { d.from[section].file }
 
 /// The text of a code row.
 pub fn Diff.line(d: Diff, r: Row) -> str { d.code[r.section].line(r.at) }
@@ -89,7 +94,7 @@ pub fn prompt_sections(w: redreel.workspace.Workspace, pos: u64) -> Vec<Section>
         let path = shorten(s.files[c.file], s.cwd)
         if !c.before.known() || !c.after.known() {
             let tag = if c.kind is .Unrecorded { OUTSIDE } else { "full file not in the log, showing the recorded hunks" }
-            out.push(Section { path, tag: tag.clone(), raw: [redreel.session.Hunk { old_start: h.old_start, old_lines: h.old_lines, new_start: h.new_start, new_lines: h.new_lines, lines: h.lines.clone() } for h in c.hunks] })
+            out.push(Section { path, tag: tag.clone(), raw: c.shown_hunks() })
             continue
         }
         // Several edits to one file in a row read better as one diff.
@@ -125,7 +130,7 @@ pub fn review_sections(w: redreel.workspace.Workspace, move fs: Vec<redreel.revi
         let bad = false
         for h in f.hunks { if h.status is .Reverted { bad = true } }
         let redreel.review.FileReview { file, reviewed, current, hunks } = move f
-        let x = Section { path: shorten(w.session.files[file], w.session.cwd), old: move reviewed, new: move current, blocks: move hunks, judged: true }
+        let x = Section { path: shorten(w.session.files[file], w.session.cwd), file, old: move reviewed, new: move current, blocks: move hunks, judged: true }
         if bad { out.push(move x) } else { rest.push(move x) }
     }
     out.append_move(move rest)
@@ -232,7 +237,8 @@ priv fn push_raw(mut d: Diff, s: u64, raw: Vec<redreel.session.Hunk>, lang: str)
     for r in raw {
         let h = d.hunks.len()
         let header = d.rows.len()
-        d.labels.push("lines ${r.old_start} → ${r.new_start}, line numbers as recorded")
+        let numbered = r.old_start + r.new_start > 0
+        d.labels.push(if numbered { "lines ${r.old_start} → ${r.new_start}, line numbers as recorded" } else { "line numbers not recorded" })
         d.rows.push(Row { kind: .Hunk, section: s, hunk: h, at: d.labels.len() - 1 })
         let lx = syntax.start(lang)
         let old_no = r.old_start
@@ -249,8 +255,8 @@ priv fn push_raw(mut d: Diff, s: u64, raw: Vec<redreel.session.Hunk>, lang: str)
             }
             d.rows.push(Row {
                 kind, section: s, hunk: h
-                old_no: if kind is .Added { 0 } else { old_no }
-                new_no: if kind is .Removed { 0 } else { new_no }
+                old_no: if kind is .Added || !numbered { 0 } else { old_no }
+                new_no: if kind is .Removed || !numbered { 0 } else { new_no }
                 at: d.code[s].lines.len() - 1
             })
             if !(kind is .Added) { old_no += 1 }

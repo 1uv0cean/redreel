@@ -201,21 +201,21 @@ priv fn find_block(fs: Vec<FileReview>, skip_file: u64, skip_hunk: u64, gone: Ve
 
 /// A review that follows Current along the timeline and compares again only the files that differ
 /// from the last look. One tracker serves one pair of HEAD and Reviewed.
-pub struct Tracker { priv seen: Vec<redreel.session.Body>, priv fs: Vec<FileReview>, pub unknown: u64 = 0 }
+pub struct Tracker { priv seen: Vec<redreel.session.Body>, priv fs: Vec<FileReview>, pub unknown: Vec<u64> = [] }
 
 pub fn Tracker.new() -> Tracker { Tracker { seen: [], fs: [] } }
 
 /// Moves to `current`. A file absent from any of the three snapshots, or `.Unknown` there, is
-/// left out and counted: a guess would show reversions that never happened.
+/// left out and listed: a guess would show reversions that never happened.
 pub fn Tracker.follow(mut t: Tracker, heads: Vec<redreel.session.Body>, reviewed: Vec<redreel.session.Body>, current: Vec<redreel.session.Body>) {
-    t.unknown = 0
+    t.unknown = []
     for i in 0..current.len() {
         if i >= t.fs.len() {
             t.fs.push(FileReview { file: i, reviewed: [], current: [], hunks: [] })
             t.seen.push(.Unknown)
         }
         let usable = i < heads.len() && i < reviewed.len() && heads[i].known() && reviewed[i].known() && current[i].known()
-        if !usable { t.unknown += 1 }
+        if !usable { t.unknown.push(i) }
         if t.seen[i] == current[i] { continue }
         t.seen[i] = current[i].clone()
         t.fs[i] = if usable && !reviewed[i].same(current[i]) { compare(i, heads[i].text(), reviewed[i].text(), current[i].text()) }
@@ -243,7 +243,7 @@ pub fn Tracker.files(t: Tracker) -> Vec<FileReview> {
 pub fn review(heads: Vec<redreel.session.Body>, reviewed: Vec<redreel.session.Body>, current: Vec<redreel.session.Body>) -> (Vec<FileReview>, u64) {
     let t = Tracker.new()
     t.follow(heads, reviewed, current)
-    (t.files(), t.unknown)
+    (t.files(), t.unknown.len())
 }
 
 pub fn count(fs: Vec<FileReview>, s: Status) -> u64 {

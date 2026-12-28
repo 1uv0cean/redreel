@@ -101,7 +101,7 @@ test "following the timeline gives the same answer as reviewing from scratch" {
             for p in [4u64, 0, 3, 2, 4, 1, 3] {
                 t.follow(heads, s.bodies_at(mark), s.bodies_at(p))
                 let (fs, unknown) = review(heads, s.bodies_at(mark), s.bodies_at(p))
-                assert t.reverted() == count(fs, .Reverted) && t.unknown == unknown
+                assert t.reverted() == count(fs, .Reverted) && t.unknown.len() == unknown
                 assert t.files().len() == fs.len()
             }
         }

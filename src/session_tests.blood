@@ -114,3 +114,32 @@ test "tabs lost from the logged patch come back from the recorded strings" {
     let log = edit_record("p1", "\"f\\n\"", "[{\"oldStart\":1,\"oldLines\":1,\"newStart\":1,\"newLines\":2,\"lines\":[\" f\",\"+    g\"]}]", "f\n", "f\n\tg\n")
     assert load(log).changes[0].after == Body.Text("f\n\tg\n")
 }
+
+test "edits of a subagent join the prompt they ran under, in time order" {
+    let main = "{\"type\":\"user\",\"cwd\":\"/p\",\"promptId\":\"a\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"message\":{\"content\":\"go\"}}\n{\"type\":\"user\",\"promptId\":\"a\",\"timestamp\":\"2026-01-01T00:00:01Z\",\"toolUseResult\":{\"type\":\"create\",\"filePath\":\"/p/x\",\"content\":\"one\\ntwo\\n\",\"structuredPatch\":[]}}\n{\"type\":\"user\",\"promptId\":\"b\",\"timestamp\":\"2026-01-01T00:00:09Z\",\"toolUseResult\":{\"filePath\":\"/p/x\",\"oldString\":\"TWO\",\"newString\":\"three\",\"structuredPatch\":[{\"oldStart\":1,\"oldLines\":2,\"newStart\":1,\"newLines\":2,\"lines\":[\" one\",\"-TWO\",\"+three\"]}]}}\n"
+    let ask = "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"ID\",\"name\":\"Edit\",\"input\":{\"file_path\":\"/p/x\",\"old_string\":\"OLD\",\"new_string\":\"NEW\"}}]}}\n"
+    let done = "{\"type\":\"user\",\"promptId\":\"PROMPT\",\"timestamp\":\"2026-01-01T00:00:05Z\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"ID\",\"content\":\"ok\"ERR}]}}\n"
+    let good = "${ask.replace("ID", "1").replace("OLD", "two").replace("NEW", "TWO")}${done.replace("ID", "1").replace("PROMPT", "a").replace("ERR", "")}"
+    let failed = "${ask.replace("ID", "2")}${done.replace("ID", "2").replace("PROMPT", "a").replace("ERR", ",\"is_error\":true")}"
+    let stray = "${ask.replace("ID", "3")}${done.replace("ID", "3").replace("PROMPT", "zzz").replace("ERR", "")}"
+    let s = parse(main)
+    let agent = Subagent.new()
+    // In two reads, with the request in one and its result in the other.
+    let all = "${good}${failed}${stray}"
+    let cut = all.find("\n") ?? 0
+    agent.append(all[0..cut + 1])
+    agent.append(all[cut + 1..all.len()])
+    s.join([agent])
+    s.resolve([], [Body.Unknown])
+    assert s.changes.len() == 3 && s.skipped == 0
+    assert s.changes[1].kind == Kind.Edit && s.changes[1].prompt == 0
+    assert s.body_at(0, 0) == Body.Text("one\nTWO\n") && s.body_at(0, 1) == Body.Text("one\nthree\n")
+    // Alone, without contents to apply it to, the request itself is shown and nothing is guessed.
+    let lone = parse("{\"type\":\"user\",\"promptId\":\"a\",\"message\":{\"content\":\"go\"}}\n")
+    let one = Subagent.new()
+    one.append(good)
+    lone.join([one])
+    lone.resolve([], [Body.Text("unrelated\n")])
+    assert !lone.changes[0].after.known() && !lone.changes[0].before.known()
+    assert lone.changes[0].shown_hunks()[0].lines == ["-two", "+TWO"]
+}

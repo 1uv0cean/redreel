@@ -227,3 +227,43 @@ test "another session is not opened over an unsaved note" {
         assert s.open.is_some()
     }
 }
+
+test "live updates leave the reader where they are" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("redreel")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let log = "${t.path()}/s.jsonl"
+        let all = std.sys.Fs.read_text("fixtures/demo-session.jsonl")?
+        // Everything up to prompt 5, then a line that is still being written, then the rest.
+        let cut = all.find("\"promptId\":\"prompt-5\"")?
+        std.sys.write_text(log, all[0..cut])?
+        let src = redreel.workspace.Source.open(log)?
+        let s = State.new(src.workspace())
+        assert s.w.session.prompts.len() == 4 && s.w.session.skipped == 0 && !src.refresh()?
+        send(mut s, .Goto { pos: 2 })
+        send(mut s, .ToggleReviewed)
+        send(mut s, .Goto { pos: 0 })
+        let row = s.diff.hunks[0].first + 1
+        send(mut s, .Pick { row, extend: false })
+        send(mut s, .StartNote)
+        send(mut s, .NoteText { text: "half a thou" })
+        s.offset = 40.0
+        std.sys.write_text(log, all)?
+        assert src.refresh()? && !src.refresh()?
+        s.replace(src.workspace())
+        assert s.w.session.prompts.len() == 5 && s.pos == 0 && s.sel == .Some((row, row)) && s.offset == 40.0
+        assert (if s.draft is .Some(d) { d.text.clone() } else { "" }) == "half a thou" && s.ticks[3].reverted == 1
+        // Read in two parts or at once, it is the same session.
+        let whole = redreel.workspace.open(log)?
+        for f in 0..whole.session.files.len() { for p in 0..5u64 { assert whole.session.body_at(f, p) == s.w.session.body_at(f, p) } }
+        // Someone waiting at the end sees the newest prompt.
+        std.sys.write_text(log, all[0..cut])?
+        let _ = src.refresh()?
+        let live = State.new(src.workspace())
+        assert live.pos == 3
+        std.sys.write_text(log, all)?
+        let _ = src.refresh()?
+        live.replace(src.workspace())
+        assert live.pos == 4
+    }
+}

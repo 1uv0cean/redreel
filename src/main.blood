@@ -33,13 +33,14 @@ pub fn main() -> u8 {
             say("redreel: no Claude Code session found for this folder. Pass a session file: redreel SESSION.jsonl")
             return 1
         }
-        let w = redreel.workspace.open(log) catch { e => { say("redreel: cannot read ${log}: $e"); return 1 } }
+        let src = redreel.workspace.Source.open(log) catch { e => { say("redreel: cannot read ${log}: $e"); return 1 } }
+        let w = src.workspace()
         if first == "--summary" { return print(summary(w.session)) }
         let state = redreel.app.State.new(move w)
         if first == "--shot" { return shot(move state, log, args[1], if args.len() > 3 { args[3] } else { "" }) }
         let dir = redreel.store.dir_of(std.sys.Env.var("XDG_STATE_HOME") ?? "", std.sys.Env.var("HOME") ?? "")
         let file = restore(mut state, dir, log)
-        window(move state, dir, log, file)
+        window(move state, move src, dir, file)
     }
 }
 
@@ -68,7 +69,7 @@ priv fn summary(s: redreel.session.Session) -> str {
     "prompts ${s.prompts.len()}, files ${s.files.len()}, changes ${s.changes.len() - gaps} (${unknown} known only as hunks), unrecorded changes ${gaps}, unreadable lines ${s.skipped}\n"
 }
 
-priv fn window(move state: redreel.app.State, dir: str, move log: str, move file: str) -> u8 needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+priv fn window(move state: redreel.app.State, move src: redreel.workspace.Source, dir: str, move file: str) -> u8 needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let sh = ui.Window.open(W, H, "RedReel", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard { min_w_pt: 860.0, min_h_pt: 520.0 })
     if !sh.is_open() { say("redreel: could not open a window"); return 2 }
     defer sh.close()
@@ -76,6 +77,8 @@ priv fn window(move state: redreel.app.State, dir: str, move log: str, move file
     let scene = ui.Scene.new<redreel.app.Msg>(W, H)
     // `Window.run_with`, written out: v0.0.25 refuses a callback with effects there (`block_expand`).
     let (drv, pump) = ui.engine.RunDriver.begin(mut sh, mut scene, 16)
+    // Each look at the log schedules the next one. Only a full dispatch starts the timer.
+    ui.dispatch_with(mut scene, mut state, redreel.app.Msg.Poll, redreel.app.draw, redreel.app.update)
     loop {
         match move pump {
             .Done => break
@@ -87,7 +90,7 @@ priv fn window(move state: redreel.app.State, dir: str, move log: str, move file
             }
             .On { msg } => {
                 let cmds = ui.dispatch_prepare(mut scene)
-                let out = handle(host, dir, mut log, mut file, mut state, move msg, move cmds)
+                let out = handle(host, dir, mut src, mut file, mut state, move msg, move cmds)
                 ui.dispatch_commit(mut scene, move out)
                 pump = .Draw
             }
@@ -97,8 +100,17 @@ priv fn window(move state: redreel.app.State, dir: str, move log: str, move file
 }
 
 /// `update`, then the clipboard, saving or reading work it asked for.
-priv fn handle(host: u64, dir: str, mut log: str, mut file: str, mut s: redreel.app.State, move msg: redreel.app.Msg, move cmds: ui.Cmds<redreel.app.Msg>) -> ui.Cmds<redreel.app.Msg> needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+priv fn handle(host: u64, dir: str, mut src: redreel.workspace.Source, mut file: str, mut s: redreel.app.State, move msg: redreel.app.Msg, move cmds: ui.Cmds<redreel.app.Msg>) -> ui.Cmds<redreel.app.Msg> needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let poll = msg is .Poll
     let out = redreel.app.update(mut s, move msg, move cmds)
+    if poll {
+        let t = std.perf.now_ns()
+        // A log that cannot be read right now may be back at the next look.
+        if src.refresh() catch { std.sys.IoError { .. } => false } { s.replace(src.workspace()) }
+        // At most a tenth of the time goes to this, however large the session.
+        s.poll_ms = std.num.max((std.perf.now_ns() - t) / 1_000_000 * 10, 1000).to_i64()
+        return move out
+    }
     if std.mem.take(mut s.clipboard) is .Some(text) {
         if !ui.engine.host_clipboard_write(host, text) { s.toast = "The clipboard refused the text" }
     }
@@ -109,18 +121,18 @@ priv fn handle(host: u64, dir: str, mut log: str, mut file: str, mut s: redreel.
             s.dirty = false
         } catch { e => { say("redreel: cannot save ${file}: $e"); s.toast = "Could not save your review" } }
     }
-    if s.picking && s.logs.len() == 0 { s.logs = redreel.workspace.logs_beside(log) }
+    if s.picking && s.logs.len() == 0 { s.logs = redreel.workspace.logs_beside(src.log) }
     if !s.picking { s.logs = [] }
     if std.mem.take(mut s.open) is .Some(next) {
         if s.dirty && !file.is_empty() { s.toast = "Your review is not saved yet, so this session stays open" }
         else {
-            match move try redreel.workspace.open(next) {
-                .Ok(w) => {
-                    let fresh = redreel.app.State.new(move w)
+            match move try redreel.workspace.Source.open(next) {
+                .Ok(other) => {
+                    let fresh = redreel.app.State.new(other.workspace())
                     fresh.view_h = s.view_h
                     fresh.side_h = s.side_h
-                    log = next.clone()
-                    file = restore(mut fresh, dir, log)
+                    src = move other
+                    file = restore(mut fresh, dir, next)
                     s = move fresh
                 }
                 .Err(_) => { s.toast = "Could not read that session file" }
@@ -129,8 +141,8 @@ priv fn handle(host: u64, dir: str, mut log: str, mut file: str, mut s: redreel.
     }
     if s.reload {
         s.reload = false
-        match move try redreel.workspace.open(log) {
-            .Ok(w) => s.replace(move w)
+        match move try src.refresh() {
+            .Ok(_) => { s.replace(src.workspace()); s.toast = "Reloaded: ${s.w.session.prompts.len()} prompts" }
             .Err(_) => { s.toast = "Could not read the session file again" }
         }
     }

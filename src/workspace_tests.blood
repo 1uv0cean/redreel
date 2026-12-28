@@ -145,3 +145,29 @@ test "log times show on the local clock" {
         assert local_clock("") == "" && local_clock("yesterday") == ""
     }
 }
+
+test "work committed after the session is progress, not a reversion" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("redreel")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = std.path.resolve(t.path())?
+        let s = demo_repo(dir)?
+        // The base commit is from before the session; later the final files are committed and edited on.
+        sh(dir, "GIT_COMMITTER_DATE=2026-01-01T00:00:00Z ${GIT} commit -q --amend -m base")?
+        sh(dir, "printf 'export const later = 1;\\n' >> src/cart.ts && git add -A && ${GIT} commit -qm later")?
+        let w = from_session(move s)
+        let cart = w.session.files.find_index({ f => f.ends_with("cart.ts") }) ?? 99
+        let user = w.session.files.find_index({ f => f.ends_with("user.ts") }) ?? 99
+        assert w.heads[cart].same(w.disks[cart]) && !w.starts[cart].same(w.heads[cart])
+        // Measured from HEAD, the added line and the moved code in cart.ts would count as lost work.
+        let (fs, _) = redreel.review.review(w.starts, w.bodies(4), w.bodies(5))
+        assert redreel.review.count(fs, .Reverted) == 0
+        let (naive, _) = redreel.review.review(w.heads, w.bodies(4), w.bodies(5))
+        assert redreel.review.count(naive, .Reverted) > 0
+        let (real, _) = redreel.review.review(w.starts, w.bodies(2), w.bodies(5))
+        assert redreel.review.count(real, .Reverted) == 1
+        for f in real { for h in f.hunks { if h.status is .Reverted { assert f.file == user } } }
+        // A file only Git knows is read from the commit the session began on.
+        assert w.starts.len() == w.session.files.len() && w.logged <= w.session.files.len()
+    }
+}
