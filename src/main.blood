@@ -4,7 +4,7 @@ const W: f32 = 1280.0
 const H: f32 = 820.0
 
 const USAGE: str = "usage:
-  redreel [SESSION.jsonl | PROJECT_FOLDER]    open a session (default: the newest one for this folder)
+  redreel [SESSION.jsonl | PROJECT_FOLDER]    open a session (default: the newest one for this folder, or of all)
   redreel --summary SESSION.jsonl             print counts only
   redreel --shot OUT.png SESSION.jsonl [KEYS] render without a window, after comma-separated keys
   redreel --bench-scroll [OUT.png]            measure scrolling 50,000 highlighted lines
@@ -29,6 +29,12 @@ pub fn main() -> u8 {
         }
         if first == "--shot" && args.len() < 3 || first == "--summary" && args.len() < 2 { say(USAGE); return 2 }
         let log = if first == "--shot" { args[2].clone() } else if first == "--summary" { args[1].clone() } else { find_log(first) }
+        let note = ""
+        // Opened from Finder there is no project folder to go by.
+        if log.is_empty() && first.is_empty() {
+            log = redreel.workspace.newest_log(redreel.workspace.Homes.find(), "") ?? "/dev/null"
+            note = if log == "/dev/null" { "No Claude Code or Codex session on this Mac yet" } else { "No session for this folder, so this is the newest one. Press S for others." }
+        }
         if log.is_empty() {
             say("redreel: no Claude Code or Codex session found for this folder. Pass a session file: redreel SESSION.jsonl")
             return 1
@@ -40,6 +46,7 @@ pub fn main() -> u8 {
         if first == "--shot" { return shot(move state, log, args[1], if args.len() > 3 { args[3] } else { "" }) }
         let dir = redreel.store.dir_of(std.sys.Env.var("XDG_STATE_HOME") ?? "", std.sys.Env.var("HOME") ?? "")
         let file = restore(mut state, dir, log)
+        if state.toast.is_empty() { state.toast = note }
         window(move state, move src, dir, file)
     }
 }

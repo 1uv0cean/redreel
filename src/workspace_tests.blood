@@ -189,7 +189,10 @@ test "both tools' logs of a project are found, newest first, without agents or o
         std.sys.write_text("${day}/other.jsonl", meta.replace("/my/app", "/my/app2"))?
         assert (newest_log(h, "/my/app") ?? "") == "${day}/r.jsonl"
         let all = logs_like(h, "${day}/r.jsonl", "/my/app")
-        assert [l.title.clone() for l in all] == ["from codex", "from claude"] && all[0].codex && !all[1].codex
+        assert [l.title.clone() for l in all] == ["from codex", "from claude", "from codex"] && all[0].codex && !all[1].codex
+        // Other projects come after this one, whatever their age.
+        assert [l.dir.clone() for l in all] == ["/my/app", "/my/app", "/my/app2"]
+        assert (newest_log(h, "/none") ?? "") == "" && newest_log(h, "").is_some()
     }
 }
 

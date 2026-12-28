@@ -345,12 +345,20 @@ priv fn claude_folder(h: Homes, dir: str) -> str {
     "${h.claude}/projects/${key.to_str() ?? ""}"
 }
 
-/// The newest session log of either tool for project folder `dir`.
+/// The newest session log of either tool for project folder `dir`, or of any project when it is "".
 pub fn newest_log(h: Homes, dir: str) -> Option<str> needs { std.sys.Fs } {
-    let all = logs_in(claude_folder(h, dir), false)
+    let all = logs_of(h, dir)
+    if all.len() > 0 { .Some(all[0].path.clone()) } else { .None }
+}
+
+/// The logs of project `dir`, or of every project when it is "", newest first.
+priv fn logs_of(h: Homes, dir: str) -> Vec<LogRef> needs { std.sys.Fs } {
+    let all: Vec<LogRef> = []
+    if dir.is_empty() { for p in std.sys.Fs.list("${h.claude}/projects") ?? [] { all.append_move(logs_in("${h.claude}/projects/${p.name}", false)) } }
+    else { all = logs_in(claude_folder(h, dir), false) }
     all.append_move(codex_logs(h, dir))
     sort_logs(mut all)
-    if all.len() > 0 { .Some(all[0].path.clone()) } else { .None }
+    all
 }
 
 priv fn sort_logs(mut all: Vec<LogRef>) { all.sort_by({ a, b => b.modified.cmp(a.modified) }) }
@@ -361,7 +369,7 @@ priv fn logs_in(folder: str, codex: bool) -> Vec<LogRef> needs { std.sys.Fs } {
         if !e.name.ends_with(".jsonl") { continue }
         let path = std.path.join(folder, e.name)
         let at = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => continue }
-        out.push(LogRef { path, title: "", when: "", modified: at.modified.ns, codex })
+        out.push(LogRef { path, title: "", dir: "", when: "", modified: at.modified.ns, codex })
     }
     out
 }
@@ -376,7 +384,7 @@ priv fn codex_logs(h: Homes, dir: str) -> Vec<LogRef> needs { std.sys.Fs } {
         for m in std.sys.Fs.list("${root}/${y.name}") ?? [] {
             for d in std.sys.Fs.list("${root}/${y.name}/${m.name}") ?? [] {
                 for x in logs_in("${root}/${y.name}/${m.name}/${d.name}", true) {
-                    if !holds(start_of(x.path, 1024), want) { continue }
+                    if !dir.is_empty() && !holds(start_of(x.path, 1024), want) { continue }
                     if !holds(start_of(x.path, HEAD_BYTES), "\"source\":{\"subagent\"") { out.push(x.clone()) }
                 }
             }
@@ -388,26 +396,27 @@ priv fn codex_logs(h: Homes, dir: str) -> Vec<LogRef> needs { std.sys.Fs } {
 priv fn holds(bytes: std.bytes.Bytes, want: str) -> bool { std.bytes.find(bytes, 0, bytes.len(), std.bytes.of_str(want)) < bytes.len() }
 
 /// One session log to choose from.
-pub struct LogRef { pub path: str, pub title: str, pub when: str, pub modified: i64, pub codex: bool }
+pub struct LogRef { pub path: str, pub title: str, pub dir: str, pub when: str, pub modified: i64, pub codex: bool }
 
 const MAX_LOGS: u64 = 200
 const HEAD_BYTES: u64 = 262_144
 
-/// The other sessions of the project, newest first, each named by its first prompt. A log from
-/// anywhere else is listed with its neighbours.
+/// The sessions of the project, then those of every other project, both newest first and each named
+/// by its first prompt. A log from anywhere else is listed with its neighbours.
 pub fn logs_like(h: Homes, log: str, dir: str) -> Vec<LogRef> needs { std.sys.Fs, std.sys.Clock } {
     let beside = std.path.parent(log) ?? ""
     let claude = claude_folder(h, dir)
-    let out: Vec<LogRef> = []
-    if !dir.is_empty() {
-        out.append_move(logs_in(claude, false))
-        out.append_move(codex_logs(h, dir))
-    }
+    let out = if dir.is_empty() { [] } else { logs_of(h, dir) }
     if beside != claude && !log.starts_with("${h.codex}/") { out.append_move(logs_in(beside, false)) }
     sort_logs(mut out)
+    let seen: Set<str> = Set.new()
+    for l in out { let _ = seen.insert(l.path.clone()) }
+    for l in logs_of(h, "") { if !seen.contains(l.path) { out.push(l.clone()) } }
     if out.len() > MAX_LOGS { out.truncate(MAX_LOGS) }
     for i in 0..out.len() {
-        out[i].title = title_of(out[i].path)
+        let s = redreel.session.parse(start_of(out[i].path, HEAD_BYTES))
+        out[i].title = title_of(s)
+        out[i].dir = s.cwd.clone()
         out[i].when = try { std.time.format_civil(std.time.local(std.time.Timestamp { ns: out[i].modified })?, "%Y-%m-%d %H:%M") } catch { _ => "" }
     }
     out
@@ -415,8 +424,8 @@ pub fn logs_like(h: Homes, log: str, dir: str) -> Vec<LogRef> needs { std.sys.Fs
 
 /// The first prompt near the start of a log. Logs can be huge, so only the start is read, and
 /// the line cut off at its end is one `parse` skips.
-priv fn title_of(path: str) -> str needs { std.sys.Fs } {
-    for p in redreel.session.parse(start_of(path, HEAD_BYTES)).prompts { if !p.text.is_empty() { return p.text.clone() } }
+priv fn title_of(s: redreel.session.Session) -> str {
+    for p in s.prompts { if !p.text.is_empty() { return p.text.clone() } }
     ""
 }
 
